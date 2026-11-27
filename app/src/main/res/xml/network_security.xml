@@ -1,0 +1,9 @@
+<network-security-config>
+    <!-- DSM addresses are entered at runtime. DsmNas gates HTTP behind the login switch. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
