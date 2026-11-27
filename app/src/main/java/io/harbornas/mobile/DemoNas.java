@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,6 +56,13 @@ final class DemoNas implements Nas {
     }
 
     @Override public Device device() { return new Device("Home NAS", "DS923+", "7.2.2"); }
+
+    @Override public Usage usage() { return new Usage(34, 2457600, 327680); }
+
+    @Override public List<NetworkInterface> networkInterfaces() {
+        return Collections.singletonList(new NetworkInterface("LAN 1",
+                Collections.singletonList("192.0.2.24")));
+    }
 
     @Override public Page files(String folder, int offset, String sort, boolean descending) throws Exception {
         if (!folder.isEmpty()) requireFolder(folder);

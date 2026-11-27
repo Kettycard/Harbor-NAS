@@ -31,6 +31,8 @@ import java.util.concurrent.atomic.AtomicReference;
 final class ApiIntegrationTest {
     private static final String FILE = "SYNO.FileStation.";
     private static final String AUTH = "SYNO.API.Auth";
+    private static final String UTILIZATION = "SYNO.Core.System.Utilization";
+    private static final String NETWORK = "SYNO.DSM.Network";
     private static final String SID = "test-session-1";
     private static final String TOKEN = "test-token";
     private static final String FOLDER = "/资料";
@@ -145,6 +147,8 @@ final class ApiIntegrationTest {
         AtomicBoolean logout = new AtomicBoolean();
         AtomicBoolean expired = new AtomicBoolean();
         AtomicBoolean redirect = new AtomicBoolean();
+        AtomicBoolean partialUsage = new AtomicBoolean();
+        AtomicBoolean networkDenied = new AtomicBoolean();
         try (Fixture fixture = new Fixture() {
             @Override void handler(HttpExchange exchange) throws Exception {
                 Map<String, String> args = request(exchange);
@@ -155,8 +159,9 @@ final class ApiIntegrationTest {
                     JSONObject endpoints = new JSONObject();
                     for (String name : args.get("query").split(",")) {
                         String path = name.equals(AUTH) ? "auth.cgi" : name.equals(FILE + "Download") ? "FileStation/download.cgi" : "entry.cgi";
-                        int min = name.equals("SYNO.DSM.Info") ? 2 : 1;
-                        endpoints.put(name, json("path", path, "minVersion", min, "maxVersion", 6));
+                        int min = name.equals("SYNO.DSM.Info") || name.equals(NETWORK) ? 2 : 1;
+                        int max = name.equals(UTILIZATION) ? 1 : name.equals(NETWORK) ? 2 : 6;
+                        endpoints.put(name, json("path", path, "minVersion", min, "maxVersion", max));
                     }
                     send(exchange, ok(endpoints));
                     return;
@@ -189,6 +194,30 @@ final class ApiIntegrationTest {
                         return;
                     case "SYNO.Core.System":
                         send(exchange, ok(json("hostname", "Lab-NAS")));
+                        return;
+                    case UTILIZATION:
+                        expect("get", method);
+                        expect("1", args.get("version"));
+                        if (expired.get()) { send(exchange, error(119)); return; }
+                        if (partialUsage.get()) {
+                            send(exchange, ok(json("cpu", json("user_load", 12),
+                                    "network", new JSONArray().put(json("device", "total", "rx", 0)))));
+                            return;
+                        }
+                        send(exchange, ok(json("cpu", json("user_load", 12, "system_load", 8, "other_load", 3),
+                                "network", new JSONArray().put(json("device", "eth0", "rx", 55, "tx", 25))
+                                        .put(json("device", "total", "rx", 12345678901L, "tx", 675)))));
+                        return;
+                    case NETWORK:
+                        expect("list", method);
+                        expect("2", args.get("version"));
+                        if (networkDenied.get()) { send(exchange, error(105)); return; }
+                        JSONObject mainLink = json("id", "ovs_eth0",
+                                "ip", new JSONArray().put(json("address", "192.0.2.15")),
+                                "ipv6", new JSONArray().put(json("address", "2001:db8::15")));
+                        JSONObject inactiveLink = json("id", "eth1",
+                                "ip", new JSONArray().put(json("address", "0.0.0.0")));
+                        send(exchange, ok(json("interfaces", new JSONArray().put(mainLink).put(inactiveLink))));
                         return;
                     case FILE + "List":
                         if (redirect.get()) {
@@ -327,6 +356,23 @@ final class ApiIntegrationTest {
             DsmNas nas = fixture.login("123456");
             expect("Lab-NAS", nas.device().name);
             expect("DS923+", nas.device().model);
+            Nas.Usage usage = nas.usage();
+            expect(23, usage.cpuPercent);
+            expect(12345678901L, usage.receiveBytesPerSecond);
+            expect(675L, usage.sendBytesPerSecond);
+            List<Nas.NetworkInterface> links = nas.networkInterfaces();
+            expect(1, links.size());
+            expect("ovs_eth0", links.get(0).name);
+            expect(List.of("192.0.2.15", "2001:db8::15"), links.get(0).addresses);
+            partialUsage.set(true);
+            Nas.Usage partial = nas.usage();
+            expect(-1, partial.cpuPercent);
+            expect(0L, partial.receiveBytesPerSecond);
+            expect(-1L, partial.sendBytesPerSecond);
+            networkDenied.set(true);
+            DsmNas.DsmError denied = fails(DsmNas.DsmError.class, nas::networkInterfaces);
+            expect(105, denied.code);
+            expect(false, denied.sessionExpired());
             Nas.Entry share = nas.files("", 0, "name", false).entries.get(0);
             expect(400L, share.free);
             Nas.Page page = nas.files(FOLDER, 0, "mtime", true);
@@ -360,6 +406,7 @@ final class ApiIntegrationTest {
             fails(IOException.class, () -> nas.files("", 0, "name", false));
             redirect.set(false);
             expired.set(true);
+            expect(true, fails(DsmNas.DsmError.class, nas::usage).sessionExpired());
             DsmNas.DsmError failure = fails(DsmNas.DsmError.class,
                     () -> nas.download(file, () -> { throw new AssertionError("Error was opened as a file"); }, 10, null));
             expect(true, failure.sessionExpired());

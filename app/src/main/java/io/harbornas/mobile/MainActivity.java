@@ -16,6 +16,8 @@ import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
@@ -32,6 +34,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -66,10 +69,13 @@ public final class MainActivity extends Activity {
     private static final int SECRET = PLAIN | InputType.TYPE_TEXT_VARIATION_PASSWORD;
     private static final int ADDRESS = PLAIN | InputType.TYPE_TEXT_VARIATION_URI;
     private static final long MIB = 1024L * 1024;
+    private static final long USAGE_REFRESH_MS = 10_000;
     private static final String[] NAV = {"概览", "文件", "容器", "设置"};
     private static final String[] NAV_ICONS = {"home", "folder", "box", "settings"};
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler homeHandler = new Handler(Looper.getMainLooper());
+    private final Runnable usageRefresh = this::refreshUsage;
     private SharedPreferences prefs;
     private Ui ui;
     private LinearLayout root, body, bottom;
@@ -78,6 +84,7 @@ public final class MainActivity extends Activity {
     private URI server;
     private String account = "";
     private boolean demo, loading, busy, starsOnly, more;
+    private boolean started, usageRefreshing;
     private volatile boolean destroyed;
     private int tab = HOME;
     private int ticket, dockerSection = CONTAINERS;
@@ -89,6 +96,8 @@ public final class MainActivity extends Activity {
     private UploadPlan uploadPlan;
     private DownloadPlan downloadPlan;
     private HomeData home;
+    private TextView cpuUsageText, receiveRateText, sendRateText, usageStatusText;
+    private ProgressBar cpuUsageBar;
     private List<Nas.Container> containers = new ArrayList<>();
     private List<String> images = new ArrayList<>();
     private List<Nas.Project> projects = new ArrayList<>();
@@ -103,7 +112,21 @@ public final class MainActivity extends Activity {
         Nas.Device device;
         Nas.Page shares;
         List<Nas.Container> containers;
-        String fileError = "", containerError = "";
+        List<Nas.NetworkInterface> network;
+        UsageReading usage;
+        String fileError = "", containerError = "", networkError = "";
+    }
+
+    private static final class UsageReading {
+        final Nas.Usage value;
+        final String error;
+        final boolean canRefresh;
+
+        UsageReading(Nas.Usage value, String error, boolean canRefresh) {
+            this.value = value;
+            this.error = error;
+            this.canRefresh = canRefresh;
+        }
     }
 
     private static final class CopyPlan {
@@ -135,6 +158,18 @@ public final class MainActivity extends Activity {
         worker.execute(this::expirePreviews);
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         render(0);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        started = true;
+        scheduleUsageRefresh();
+    }
+
+    @Override protected void onStop() {
+        started = false;
+        homeHandler.removeCallbacks(usageRefresh);
+        super.onStop();
     }
 
     @Override protected void onDestroy() {
@@ -582,8 +617,65 @@ public final class MainActivity extends Activity {
                 try { result.containers = client.containers(); }
                 catch (Exception ex) { if (expired(ex)) throw ex; result.containerError = errorMessage(ex); }
             }
+            result.usage = readUsage(client);
+            try { result.network = client.networkInterfaces(); }
+            catch (Exception ex) { if (expired(ex)) throw ex; result.networkError = errorMessage(ex); }
             return result;
-        }, result -> home = result, 0);
+        }, result -> {
+            home = result;
+            scheduleUsageRefresh();
+        }, 0);
+    }
+
+    private static UsageReading readUsage(Nas client) throws Exception {
+        try {
+            Nas.Usage usage = client.usage();
+            return new UsageReading(usage, usage == null ? "此 DSM 未提供处理器与网络速率数据" : "",
+                    usage != null);
+        } catch (Exception ex) {
+            if (expired(ex)) throw ex;
+            int code = ex instanceof DsmNas.DsmError ? ((DsmNas.DsmError) ex).code : -1;
+            boolean unavailable = (code >= 102 && code <= 105) || code == 407;
+            return new UsageReading(null, errorMessage(ex), !unavailable);
+        }
+    }
+
+    private boolean canRefreshUsage() {
+        return started && nas != null && !demo && tab == HOME && !loading && !busy
+                && !usageRefreshing && home != null && home.usage.canRefresh;
+    }
+
+    private void scheduleUsageRefresh() {
+        homeHandler.removeCallbacks(usageRefresh);
+        if (canRefreshUsage()) homeHandler.postDelayed(usageRefresh, USAGE_REFRESH_MS);
+    }
+
+    private void refreshUsage() {
+        if (!canRefreshUsage()) return;
+        Nas client = nas;
+        int id = ticket;
+        usageRefreshing = true;
+        worker.execute(() -> {
+            try {
+                UsageReading reading = readUsage(client);
+                runOnUiThread(() -> {
+                    if (destroyed) return;
+                    usageRefreshing = false;
+                    if (id == ticket && tab == HOME) {
+                        home.usage = reading;
+                        updateUsageViews();
+                    }
+                    scheduleUsageRefresh();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (destroyed) return;
+                    usageRefreshing = false;
+                    if (id == ticket) logout(errorMessage(ex));
+                    else scheduleUsageRefresh();
+                });
+            }
+        });
     }
 
     private void openFolder(String path) {
@@ -682,7 +774,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHome() {
-        title("设备概览", "查看 NAS、共享文件和容器状态");
+        title("设备概览", "");
         Nas.Device device = home == null ? null : home.device;
         LinearLayout hero = ui.row();
         hero.setMinimumHeight(ui.dp(149));
@@ -704,6 +796,8 @@ public final class MainActivity extends Activity {
         hero.addView(new Graphics.NasArt(this), new LinearLayout.LayoutParams(ui.dp(compactWidth() ? 110 : 145), ui.dp(117)));
         ui.add(body, hero);
         ui.gap(body, 13);
+        renderMonitoring();
+        ui.gap(body, 12);
 
         LinearLayout stats = ui.row();
         Nas.Entry space = null;
@@ -751,6 +845,78 @@ public final class MainActivity extends Activity {
             callout(body, "容器状态暂不可用。 " + home.containerError, true);
         }
         if (home != null && loading) loadingRow(body);
+    }
+
+    private void renderMonitoring() {
+        LinearLayout card = ui.card();
+        ui.padding(card, 14, 13, 14, 13);
+        LinearLayout cpu = ui.row();
+        ui.weighted(cpu, ui.text("处理器占用", 14, ui.ink, true));
+        cpuUsageText = ui.text("—", 22, ui.primary, true);
+        cpu.addView(cpuUsageText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        ui.add(card, cpu);
+        ui.gap(card, 7);
+        cpuUsageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        cpuUsageBar.setMax(100);
+        cpuUsageBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.solid));
+        cpuUsageBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(ui.tint));
+        cpuUsageBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.addView(cpuUsageBar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(6)));
+
+        ui.gap(card, 12);
+        ui.line(card);
+        ui.gap(card, 12);
+        ui.add(card, ui.text("网络信息", 14, ui.ink, true));
+        ui.gap(card, 8);
+        LinearLayout rates = ui.row();
+        rates.setGravity(Gravity.TOP);
+        LinearLayout receive = ui.vertical();
+        LinearLayout send = ui.vertical();
+        ui.add(receive, ui.text("接收速率", 12, ui.quiet, false));
+        ui.add(send, ui.text("发送速率", 12, ui.quiet, false));
+        receiveRateText = ui.text("—", 16, ui.ink, true);
+        sendRateText = ui.text("—", 16, ui.ink, true);
+        ui.add(receive, receiveRateText);
+        ui.add(send, sendRateText);
+        ui.weighted(rates, receive);
+        ui.space(rates, 8);
+        ui.weighted(rates, send);
+        ui.add(card, rates);
+
+        usageStatusText = ui.text("", 12, ui.quiet, false);
+        ui.padding(usageStatusText, 0, 7, 0, 0);
+        ui.add(card, usageStatusText);
+        ui.gap(card, 10);
+        if (home == null || home.network == null || home.network.isEmpty()) {
+            String note = home == null ? "正在读取网口地址"
+                    : home.networkError.isEmpty() ? "未发现有 IP 地址的网口" : "网口地址暂不可用 · " + home.networkError;
+            ui.add(card, ui.text(note, 12, ui.quiet, false));
+        } else {
+            ui.add(card, ui.text("网口 IP", 12, ui.quiet, false));
+            for (Nas.NetworkInterface link : home.network) {
+                ui.gap(card, 3);
+                ui.add(card, ui.text(join(link.name, String.join(" · ", link.addresses)), 13, ui.ink, false));
+            }
+        }
+        ui.add(body, card);
+        updateUsageViews();
+    }
+
+    private void updateUsageViews() {
+        UsageReading reading = home == null ? null : home.usage;
+        Nas.Usage usage = reading == null ? null : reading.value;
+        int cpu = usage == null ? -1 : usage.cpuPercent;
+        long receive = usage == null ? -1 : usage.receiveBytesPerSecond;
+        long send = usage == null ? -1 : usage.sendBytesPerSecond;
+        cpuUsageText.setText(cpu < 0 ? "—" : cpu + "%");
+        cpuUsageBar.setProgress(Math.max(0, cpu));
+        cpuUsageBar.setVisibility(cpu < 0 ? View.INVISIBLE : View.VISIBLE);
+        receiveRateText.setText(receive < 0 ? "—" : size(receive) + "/s");
+        sendRateText.setText(send < 0 ? "—" : size(send) + "/s");
+        String status = reading == null ? "正在读取处理器占用与网络速率" : reading.error;
+        if (status.isEmpty() && cpu < 0 && receive < 0 && send < 0) status = "DSM 暂未返回监控数据";
+        usageStatusText.setText(status);
+        usageStatusText.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private LinearLayout stat(String label, String value, String description, String icon, int color,

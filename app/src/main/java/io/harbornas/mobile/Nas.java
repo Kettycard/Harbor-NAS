@@ -51,6 +51,27 @@ interface Nas {
         }
     }
 
+    final class Usage {
+        final int cpuPercent;
+        final long receiveBytesPerSecond, sendBytesPerSecond;
+
+        Usage(int cpuPercent, long receiveBytesPerSecond, long sendBytesPerSecond) {
+            this.cpuPercent = cpuPercent;
+            this.receiveBytesPerSecond = receiveBytesPerSecond;
+            this.sendBytesPerSecond = sendBytesPerSecond;
+        }
+    }
+
+    final class NetworkInterface {
+        final String name;
+        final List<String> addresses;
+
+        NetworkInterface(String name, List<String> addresses) {
+            this.name = name;
+            this.addresses = addresses;
+        }
+    }
+
     final class Project {
         final String id, name, status;
         final boolean running, controllable;
@@ -67,6 +88,8 @@ interface Nas {
     interface Progress { void bytes(long count); }
 
     Device device() throws Exception;
+    Usage usage() throws Exception;
+    List<NetworkInterface> networkInterfaces() throws Exception;
     Page files(String folder, int offset, String sort, boolean descending) throws Exception;
     Page search(String folder, String pattern) throws Exception;
     void mkdir(String folder, String name) throws Exception;

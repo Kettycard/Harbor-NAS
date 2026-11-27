@@ -39,10 +39,12 @@ final class DsmNas implements Nas {
     private static final String PROJECT = "SYNO.Docker.Project";
     private static final String DEVICE = "SYNO.DSM.Info";
     private static final String SYSTEM = "SYNO.Core.System";
+    private static final String UTILIZATION = "SYNO.Core.System.Utilization";
+    private static final String NETWORK = "SYNO.DSM.Network";
     private static final int PAGE = 100;
     private static final long MAX_JSON = 16L * 1024 * 1024;
     private static final String DETAILS = "[\"size\",\"time\"]";
-    private static final String QUERY = String.join(",", AUTH, DEVICE, SYSTEM, FILE + "List",
+    private static final String QUERY = String.join(",", AUTH, DEVICE, SYSTEM, UTILIZATION, NETWORK, FILE + "List",
             FILE + "Search", FILE + "CreateFolder", FILE + "Rename", FILE + "Delete",
             FILE + "CopyMove", FILE + "Sharing", FILE + "Upload", FILE + "Download", CONTAINER, LOG, IMAGE, PROJECT);
 
@@ -335,6 +337,60 @@ final class DsmNas implements Nas {
         String version = first(info.optString("version_string"), info.optString("version"),
                 system.optString("firmware_ver"));
         return new Device(name, model, version);
+    }
+
+    @Override public Usage usage() throws Exception {
+        if (!has(UTILIZATION)) return null;
+        JSONObject result = data(call(UTILIZATION, 1, "get"));
+        JSONObject cpu = result.optJSONObject("cpu");
+        int percent = -1;
+        if (cpu != null) {
+            int user = cpu.optInt("user_load", -1);
+            int system = cpu.optInt("system_load", -1);
+            int other = cpu.optInt("other_load", -1);
+            if (user >= 0 && user <= 100 && system >= 0 && system <= 100 && other >= 0 && other <= 100) {
+                percent = Math.min(100, user + system + other);
+            }
+        }
+        long receive = -1;
+        long send = -1;
+        JSONArray network = result.optJSONArray("network");
+        for (int index = 0; network != null && index < network.length(); index++) {
+            JSONObject link = network.optJSONObject(index);
+            if (link != null && "total".equals(link.optString("device"))) {
+                receive = link.optLong("rx", -1);
+                send = link.optLong("tx", -1);
+                break;
+            }
+        }
+        return new Usage(percent, receive, send);
+    }
+
+    @Override public List<NetworkInterface> networkInterfaces() throws Exception {
+        if (!has(NETWORK)) throw new IOException("此 DSM 未提供网口地址");
+        JSONArray links = data(call(NETWORK, 2, "list")).optJSONArray("interfaces");
+        if (links == null) throw new IOException("DSM 未返回网口信息");
+        List<NetworkInterface> interfaces = new ArrayList<>();
+        for (int index = 0; index < links.length(); index++) {
+            JSONObject link = links.optJSONObject(index);
+            if (link == null) continue;
+            List<String> addresses = new ArrayList<>();
+            addAddresses(addresses, link.optJSONArray("ip"));
+            addAddresses(addresses, link.optJSONArray("ipv6"));
+            if (!addresses.isEmpty()) interfaces.add(new NetworkInterface(link.optString("id", ""), addresses));
+        }
+        return interfaces;
+    }
+
+    private static void addAddresses(List<String> addresses, JSONArray records) {
+        for (int index = 0; records != null && index < records.length(); index++) {
+            JSONObject record = records.optJSONObject(index);
+            Object value = record == null ? null : record.opt("address");
+            if (!(value instanceof String)) continue;
+            String address = ((String) value).trim();
+            if (address.isEmpty() || address.equals("0.0.0.0") || address.equals("::")) continue;
+            if (!addresses.contains(address)) addresses.add(address);
+        }
     }
 
     @Override public Page files(String folder, int offset, String sort, boolean descending) throws Exception {
