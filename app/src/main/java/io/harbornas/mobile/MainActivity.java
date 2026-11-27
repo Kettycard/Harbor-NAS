@@ -2056,7 +2056,7 @@ public final class MainActivity extends Activity {
         ui.gap(body, 17);
         ui.add(body, ui.button(demo ? "退出演示" : "断开连接", false, () -> logout("")));
         ui.gap(body, 11);
-        TextView version = ui.text("港湾 NAS · 1.0.1", 12, ui.faint, false);
+        TextView version = ui.text("港湾 NAS · 1.0.2-beta.1", 12, ui.faint, false);
         version.setGravity(Gravity.CENTER);
         ui.add(body, version);
     }
