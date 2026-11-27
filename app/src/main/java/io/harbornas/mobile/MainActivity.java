@@ -1,7 +1,7 @@
 package io.harbornas.mobile;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Build;
@@ -26,18 +27,19 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
-import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -83,7 +85,9 @@ public final class MainActivity extends Activity {
     private final Runnable usageRefresh = this::refreshUsage;
     private SharedPreferences prefs;
     private Ui ui;
-    private LinearLayout root, body, bottom;
+    private FrameLayout root;
+    private LinearLayout body;
+    private View dock;
     private ScrollView scroll;
     private Nas nas;
     private URI server;
@@ -97,16 +101,18 @@ public final class MainActivity extends Activity {
     private boolean descending;
     private List<Nas.Entry> files = new ArrayList<>();
     private final Set<String> stars = new HashSet<>();
+    private final List<Long> networkSamples = new ArrayList<>();
     private CopyPlan copyPlan;
     private UploadPlan uploadPlan;
     private DownloadPlan downloadPlan;
     private HomeData home;
-    private TextView cpuUsageText, memoryUsageText, memoryDetailText, receiveRateText, sendRateText, usageStatusText;
-    private ProgressBar cpuUsageBar, memoryUsageBar;
+    private Graphics.RingGauge cpuGauge, memoryGauge;
+    private Graphics.WaveChart networkWave;
+    private TextView memoryDetailText, receiveRateText, sendRateText, usageStatusText;
     private List<Nas.Container> containers = new ArrayList<>();
     private List<String> images = new ArrayList<>();
     private List<Nas.Project> projects = new ArrayList<>();
-    private AlertDialog progressDialog;
+    private Dialog progressDialog;
     private TextView progressText;
     private EditText loginAddress, loginAccount, loginPassword, loginOtp;
     private Switch loginCompatibility;
@@ -153,9 +159,25 @@ public final class MainActivity extends Activity {
         DownloadPlan(Nas client, Nas.Entry file) { this.client = client; this.file = file; }
     }
 
+    private static final class SheetItem {
+        final String icon;
+        final String label;
+        final boolean danger;
+        final boolean selected;
+        final Runnable action;
+
+        SheetItem(String icon, String label, boolean danger, boolean selected, Runnable action) {
+            this.icon = icon;
+            this.label = label;
+            this.danger = danger;
+            this.selected = selected;
+            this.action = action;
+        }
+    }
+
     private interface Task<T> { T run() throws Exception; }
     private interface Result<T> { void accept(T result); }
-    private interface FormAction { void submit(AlertDialog dialog); }
+    private interface FormAction { void submit(Dialog dialog); }
     private interface Mutation { void run() throws Exception; }
 
     @Override protected void onCreate(Bundle state) {
@@ -215,37 +237,35 @@ public final class MainActivity extends Activity {
 
     private void render(int scrollY) {
         ui = new Ui(this, darkTheme());
-        root = ui.vertical();
-        root.setBackgroundColor(ui.bg);
+        root = new FrameLayout(this);
+        root.setBackground(ui.backdrop());
         root.setFocusableInTouchMode(true);
         setContentView(root);
-
-        FrameLayout top = new FrameLayout(this);
-        root.addView(top, new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
-        if (nas != null) centered(top, toolbar());
 
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
-        root.addView(scroll, new LinearLayout.LayoutParams(Ui.MATCH, 0, 1));
+        scroll.setClipToPadding(false);
+        root.addView(scroll, new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
+
         FrameLayout content = new FrameLayout(this);
         scroll.addView(content, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
         body = ui.vertical();
-        ui.padding(body, 20, nas == null ? 18 : 6, 20, 26);
+        ui.padding(body, 16, nas == null ? 24 : 12, 16, nas == null ? 28 : 104);
         centered(content, body);
 
-        bottom = ui.vertical();
         if (nas != null) {
-            bottom.setBackgroundColor(ui.surface);
-            ui.line(bottom);
-            FrameLayout dock = new FrameLayout(this);
-            centered(dock, navigation());
-            ui.add(bottom, dock);
+            dock = floatingDock();
+            int screen = getResources().getConfiguration().screenWidthDp;
+            int dockWidth = screen > 440 ? ui.dp(404) : Ui.MATCH;
+            FrameLayout.LayoutParams dockParams = new FrameLayout.LayoutParams(
+                    dockWidth, Ui.WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            dockParams.setMargins(ui.dp(18), 0, ui.dp(18), ui.dp(12));
+            root.addView(dock, dockParams);
         } else {
-            bottom.setBackgroundColor(ui.bg);
+            dock = null;
         }
-        ui.add(root, bottom);
-        setInsets(top, bottom);
+        setInsets();
 
         if (nas == null) renderLogin();
         else {
@@ -268,7 +288,7 @@ public final class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
-    private void setInsets(View top, View foot) {
+    private void setInsets() {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController controller = getWindow().getInsetsController();
             int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -281,108 +301,120 @@ public final class MainActivity extends Activity {
                 android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 android.graphics.Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
                 view.setPadding(bars.left, 0, bars.right, 0);
-                top.setPadding(0, bars.top, 0, 0);
-                foot.setPadding(0, 0, 0, Math.max(bars.bottom, keyboard.bottom));
+                int topPad = bars.top + ui.dp(nas == null ? 24 : 10);
+                int bottomBar = Math.max(bars.bottom, keyboard.bottom);
+                int bottomPad = bottomBar + ui.dp(nas == null ? 28 : 104);
+                body.setPadding(ui.dp(16), topPad, ui.dp(16), bottomPad);
+                if (dock != null) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dock.getLayoutParams();
+                    lp.bottomMargin = bars.bottom + ui.dp(12);
+                    dock.setLayoutParams(lp);
+                    dock.setVisibility(keyboard.bottom > bars.bottom ? View.GONE : View.VISIBLE);
+                }
                 return WindowInsets.CONSUMED;
             });
             root.requestApplyInsets();
         } else {
             getWindow().setStatusBarColor(ui.bg);
-            getWindow().setNavigationBarColor(nas == null ? ui.bg : ui.surface);
+            getWindow().setNavigationBarColor(ui.bg);
             getWindow().getDecorView().setSystemUiVisibility(ui.dark ? 0
                     : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         }
     }
 
-    private View toolbar() {
-        LinearLayout row = ui.row();
-        ui.padding(row, 20, 9, 20, 11);
-        View logo = ui.icon("nas", Ui.WHITE, .60f);
-        logo.setBackground(ui.round(ui.solid, 12));
-        row.addView(logo, new LinearLayout.LayoutParams(ui.dp(38), ui.dp(38)));
-        ui.space(row, 10);
-        TextView app = ui.one("港湾 NAS", 18, ui.ink, true);
-        ui.weighted(row, app);
-        if (demo && tab != HOME) {
-            row.addView(ui.badge("演示模式", ui.primary, ui.tint), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-            ui.space(row, 8);
-        }
-        if (tab != SETTINGS) ui.iconButton(row, "refresh", "刷新当前页面", ui.surface, this::refresh);
-        return row;
-    }
-
-    private View navigation() {
+    private View floatingDock() {
         LinearLayout bar = ui.row();
-        ui.padding(bar, 10, 5, 10, 5);
+        bar.setBackground(ui.dockDrawable(30));
+        ui.elevate(bar, 12);
+        ui.padding(bar, 6, 6, 6, 6);
         for (int index = 0; index < NAV.length; index++) {
-            int target = index;
+            final int target = index;
             boolean selected = index == tab;
             LinearLayout item = ui.vertical();
             item.setGravity(Gravity.CENTER);
-            item.setMinimumHeight(ui.dp(56));
+            item.setMinimumHeight(ui.dp(52));
             int color = selected ? ui.primary : ui.quiet;
-            FrameLayout pill = new FrameLayout(this);
-            pill.setBackground(ui.round(selected ? ui.tint : Color.TRANSPARENT, 15));
-            pill.addView(ui.icon(NAV_ICONS[index], color, .78f), new FrameLayout.LayoutParams(
-                    ui.dp(27), ui.dp(27), Gravity.CENTER));
-            item.addView(pill, new LinearLayout.LayoutParams(ui.dp(55), ui.dp(30)));
+            item.addView(ui.icon(NAV_ICONS[index], color, .82f), new LinearLayout.LayoutParams(
+                    ui.dp(23), ui.dp(23)));
             ui.gap(item, 2);
-            item.addView(ui.one(NAV[index], 12, color, selected), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+            item.addView(ui.one(NAV[index], 11, color, selected), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
             item.setContentDescription(NAV[index]);
             item.setSelected(selected);
-            ui.tappable(item, Color.TRANSPARENT, 0, 14, () -> navigate(target));
+            ui.tappable(item, selected ? ui.tint : Color.TRANSPARENT, 0, 24, () -> navigate(target));
             ui.weighted(bar, item);
         }
         return bar;
     }
 
-    private void title(String title, String details) {
-        TextView heading = ui.text(title, 29, ui.ink, true);
+    private void pageHeader(String titleText, String subtitle, View... rightViews) {
+        LinearLayout row = ui.row();
+        LinearLayout left = ui.vertical();
+        TextView heading = ui.text(titleText, 32, ui.ink, true);
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
-        ui.add(body, heading);
-        if (!details.isEmpty()) {
-            ui.gap(body, 5);
-            ui.add(body, ui.text(details, 14, ui.quiet, false));
+        ui.add(left, heading);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            ui.gap(left, 3);
+            ui.add(left, ui.one(subtitle, 13, ui.quiet, false));
         }
-        ui.gap(body, 16);
+        ui.weighted(row, left);
+        if (rightViews != null) {
+            for (View view : rightViews) {
+                if (view == null) continue;
+                ui.space(row, 8);
+                row.addView(view);
+            }
+        }
+        ui.add(body, row);
+        ui.gap(body, 14);
+    }
+
+    private View circleButton(String symbol, String label, Runnable action) {
+        View btn = ui.glassCircleButton(symbol, label, action);
+        btn.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(38), ui.dp(38)));
+        return btn;
     }
 
     private void renderLogin() {
-        LinearLayout hero = ui.row();
-        hero.setMinimumHeight(ui.dp(150));
-        hero.setBackground(ui.gradient(0xFF2838AA, 0xFF586AF1, 24));
-        ui.padding(hero, 18, 15, 2, 15);
-        LinearLayout copy = ui.vertical();
-        ui.add(copy, ui.text("港湾 NAS", 28, Ui.WHITE, true));
-        ui.gap(copy, 7);
-        ui.add(copy, ui.text("群晖文件与容器管理", 14, 0xFFE4EAFF, false));
-        ui.weighted(hero, copy);
-        hero.addView(new Graphics.NasArt(this), new LinearLayout.LayoutParams(ui.dp(compactWidth() ? 105 : 142), ui.dp(120)));
+        LinearLayout hero = ui.vertical();
+        hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        FrameLayout iconTray = new FrameLayout(this);
+        iconTray.setBackground(ui.glassDrawable(24));
+        ui.elevate(iconTray, 8);
+        iconTray.addView(new Graphics.NasArt(this, ui.dark), new FrameLayout.LayoutParams(ui.dp(66), ui.dp(56), Gravity.CENTER));
+        hero.addView(iconTray, new LinearLayout.LayoutParams(ui.dp(88), ui.dp(88)));
+        ui.gap(hero, 14);
+        TextView titleView = ui.text("港湾 NAS", 28, ui.ink, true);
+        titleView.setGravity(Gravity.CENTER);
+        ui.add(hero, titleView);
+        ui.gap(hero, 4);
+        TextView subView = ui.text("群晖文件与容器管理", 14, ui.quiet, false);
+        subView.setGravity(Gravity.CENTER);
+        ui.add(hero, subView);
         ui.add(body, hero);
-        ui.gap(body, 17);
+        ui.gap(body, 22);
 
         LinearLayout form = ui.card();
-        ui.padding(form, 16, 17, 16, 16);
-        ui.add(form, ui.text("连接你的 NAS", 22, ui.ink, true));
+        ui.padding(form, 18, 18, 18, 18);
+        ui.add(form, ui.text("连接你的 NAS", 20, ui.ink, true));
         ui.gap(form, 14);
         loginAddress = input(form, "DSM 地址", "https://nas.example.com:5001", ADDRESS,
                 prefs.getString("address", ""));
         loginAddress.setAutofillHints("url");
-        ui.gap(form, 11);
+        ui.gap(form, 12);
         loginAccount = input(form, "账号", "DSM 用户名", PLAIN, prefs.getString("account", ""));
         loginAccount.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
-        ui.gap(form, 11);
+        ui.gap(form, 12);
         ui.add(form, ui.text("密码", 13, ui.quiet, true));
         ui.gap(form, 6);
         LinearLayout passwordRow = ui.row();
         loginPassword = ui.field("DSM 密码", SECRET);
         loginPassword.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
         ui.weighted(passwordRow, loginPassword);
-        ui.space(passwordRow, 6);
+        ui.space(passwordRow, 8);
         FrameLayout reveal = new FrameLayout(this);
-        reveal.addView(ui.iconButton("eye", "显示密码", ui.tint, () -> togglePassword(reveal, true)),
+        reveal.addView(circleButton("eye", "显示密码", () -> togglePassword(reveal, true)),
                 new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
-        passwordRow.addView(reveal, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
+        passwordRow.addView(reveal, new LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)));
         ui.add(form, passwordRow);
         ui.gap(form, 8);
         loginOtp = ui.field("动态验证码（可选）", InputType.TYPE_CLASS_NUMBER);
@@ -391,7 +423,7 @@ public final class MainActivity extends Activity {
         ui.add(form, loginOtp);
         TextView showOtp = ui.text("使用两步验证码", 13, ui.primary, true);
         otpLink = showOtp;
-        showOtp.setMinHeight(ui.dp(42));
+        showOtp.setMinHeight(ui.dp(38));
         showOtp.setGravity(Gravity.CENTER_VERTICAL);
         ui.tappable(showOtp, Color.TRANSPARENT, 0, 8, () -> {
             loginOtp.setVisibility(View.VISIBLE);
@@ -404,23 +436,25 @@ public final class MainActivity extends Activity {
         loginCompatibility.setText("兼容连接");
         loginCompatibility.setTextColor(ui.ink);
         loginCompatibility.setTextSize(14);
-        loginCompatibility.setMinHeight(ui.dp(48));
+        loginCompatibility.setMinHeight(ui.dp(44));
         ui.add(form, loginCompatibility);
         ui.add(form, ui.text("允许 HTTP 明文登录，或手动信任 HTTPS 证书", 12, ui.quiet, false));
-        ui.gap(form, 12);
+        ui.gap(form, 14);
         loginNotice = ui.vertical();
         ui.add(form, loginNotice);
         loginButton = ui.button("连接 NAS", true, this::signIn);
         ui.add(form, loginButton);
-        ui.gap(form, 9);
+        ui.gap(form, 10);
         demoButton = ui.button("进入演示", false, () -> {
             hideKeyboard();
             connected(new DemoNas(), null, "", true);
         });
         ui.add(form, demoButton);
         ui.add(body, form);
-        ui.gap(body, 13);
-        ui.add(body, ui.text("密码只用于本次登录", 12, ui.quiet, false));
+        ui.gap(body, 14);
+        TextView note = ui.text("密码只用于本次登录", 12, ui.faint, false);
+        note.setGravity(Gravity.CENTER);
+        ui.add(body, note);
         loginPassword.setImeOptions(EditorInfo.IME_ACTION_GO);
         loginOtp.setImeOptions(EditorInfo.IME_ACTION_GO);
         loginPassword.setOnEditorActionListener((view, action, event) -> {
@@ -437,13 +471,8 @@ public final class MainActivity extends Activity {
         loginPassword.setTransformationMethod(visible ? null : PasswordTransformationMethod.getInstance());
         loginPassword.setSelection(loginPassword.length());
         reveal.removeAllViews();
-        reveal.addView(ui.iconButton(visible ? "eye-off" : "eye", visible ? "隐藏密码" : "显示密码",
-                ui.tint, () -> togglePassword(reveal, !visible)), new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
-    }
-
-    private boolean compactWidth() {
-        return getResources().getConfiguration().screenWidthDp < 370
-                || getResources().getConfiguration().fontScale > 1.2f;
+        reveal.addView(circleButton(visible ? "eye-off" : "eye", visible ? "隐藏密码" : "显示密码",
+                () -> togglePassword(reveal, !visible)), new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
     }
 
     private EditText input(LinearLayout parent, String label, String hint, int type, String value) {
@@ -462,7 +491,7 @@ public final class MainActivity extends Activity {
         loginNotice.removeAllViews();
         if (message.isEmpty()) return;
         callout(loginNotice, message, true);
-        ui.gap(loginNotice, 9);
+        ui.gap(loginNotice, 10);
     }
 
     private void signIn() {
@@ -514,7 +543,8 @@ public final class MainActivity extends Activity {
                         confirm("信任 DSM 证书？",
                                 address + "\n\nSHA-256 指纹\n" + approval.fingerprint
                                         + "\n\n请与 DSM 中的证书指纹核对。确认后仅在本次连接中信任该证书。",
-                                "信任并连接", () -> connect(address, user, password, otp, compatibility, approval.certificate));
+                                "信任并连接", false,
+                                () -> connect(address, user, password, otp, compatibility, approval.certificate));
                         return;
                     }
                     if (ex instanceof DsmNas.DsmError) {
@@ -546,6 +576,7 @@ public final class MainActivity extends Activity {
         dockerSection = CONTAINERS;
         copyPlan = null;
         home = null;
+        networkSamples.clear();
         files = new ArrayList<>();
         containers = new ArrayList<>();
         images = new ArrayList<>();
@@ -574,6 +605,7 @@ public final class MainActivity extends Activity {
         loading = false;
         uploadPlan = null;
         downloadPlan = null;
+        networkSamples.clear();
         if (client != null) worker.execute(client::logout);
         render(0);
         loginError(reason);
@@ -632,8 +664,17 @@ public final class MainActivity extends Activity {
             return result;
         }, result -> {
             home = result;
+            recordNetworkSample(result.usage);
             scheduleUsageRefresh();
         }, 0);
+    }
+
+    private void recordNetworkSample(UsageReading reading) {
+        if (reading == null || reading.value == null) return;
+        long total = Math.max(0L, reading.value.receiveBytesPerSecond) + Math.max(0L, reading.value.sendBytesPerSecond);
+        if (reading.value.receiveBytesPerSecond < 0 && reading.value.sendBytesPerSecond < 0) return;
+        networkSamples.add(total);
+        while (networkSamples.size() > 16) networkSamples.remove(0);
     }
 
     private static UsageReading readUsage(Nas client) throws Exception {
@@ -651,7 +692,7 @@ public final class MainActivity extends Activity {
 
     private boolean canRefreshUsage() {
         return started && nas != null && !demo && tab == HOME && !loading && !busy
-                && !usageRefreshing && home != null && home.usage.canRefresh;
+                && !usageRefreshing && home != null && home.usage != null && home.usage.canRefresh;
     }
 
     private void scheduleUsageRefresh() {
@@ -670,8 +711,9 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (destroyed) return;
                     usageRefreshing = false;
-                    if (id == ticket && tab == HOME) {
+                    if (id == ticket && tab == HOME && home != null) {
                         home.usage = reading;
+                        recordNetworkSample(reading);
                         updateUsageViews();
                     }
                     scheduleUsageRefresh();
@@ -726,11 +768,11 @@ public final class MainActivity extends Activity {
 
     private void callout(LinearLayout parent, String message, boolean problem) {
         LinearLayout row = ui.row();
-        row.setBackground(ui.round(problem ? ui.dangerBg : ui.tint, 13));
-        ui.padding(row, 10, 9, 12, 9);
-        row.addView(ui.icon(problem ? "warning" : "activity", problem ? ui.danger : ui.primary, .77f),
-                new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)));
-        ui.space(row, 7);
+        row.setBackground(ui.round(problem ? ui.dangerBg : ui.tint, 15));
+        ui.padding(row, 12, 10, 14, 10);
+        row.addView(ui.icon(problem ? "warning" : "activity", problem ? ui.danger : ui.primary, .80f),
+                new LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)));
+        ui.space(row, 8);
         ui.weighted(row, ui.text(message, 13, problem ? ui.danger : ui.primary, false));
         ui.add(parent, row);
     }
@@ -739,15 +781,15 @@ public final class MainActivity extends Activity {
         if (loading) loadingRow(body);
         else if (!error.isEmpty()) {
             callout(body, error, true);
-            ui.gap(body, 10);
+            ui.gap(body, 12);
             ui.add(body, ui.button("重试", false, this::refresh));
         } else emptyCard(icon, empty);
     }
 
     private void loadingRow(LinearLayout parent) {
         LinearLayout row = ui.row();
-        ui.padding(row, 8, 15, 8, 15);
-        row.addView(ui.spinner(), new LinearLayout.LayoutParams(ui.dp(21), ui.dp(21)));
+        ui.padding(row, 8, 14, 8, 14);
+        row.addView(ui.spinner(), new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
         ui.space(row, 10);
         ui.weighted(row, ui.text("正在读取…", 14, ui.quiet, false));
         ui.add(parent, row);
@@ -755,10 +797,10 @@ public final class MainActivity extends Activity {
 
     private void emptyCard(String icon, String message) {
         LinearLayout card = ui.card();
-        ui.padding(card, 18, 22, 18, 22);
+        ui.padding(card, 20, 26, 20, 26);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.addView(ui.tile(icon, ui.primary, ui.tint), new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        ui.gap(card, 11);
+        ui.gap(card, 12);
         TextView text = ui.text(message, 14, ui.quiet, false);
         text.setGravity(Gravity.CENTER);
         ui.add(card, text);
@@ -771,11 +813,11 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         ui.weighted(row, heading);
         if (action != null) {
-            TextView more = ui.text(link, 13, ui.primary, true);
+            TextView more = ui.text(link, 14, ui.primary, true);
             more.setGravity(Gravity.CENTER);
-            more.setMinHeight(ui.dp(44));
+            more.setMinHeight(ui.dp(36));
             ui.padding(more, 8, 0, 4, 0);
-            ui.tappable(more, Color.TRANSPARENT, 0, 8, action);
+            ui.tappable(more, Color.TRANSPARENT, 0, 10, action);
             row.addView(more, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
         }
         ui.add(body, row);
@@ -783,91 +825,208 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHome() {
-        title("设备概览", "");
+        View demoBadge = demo ? ui.pillBadge("演示模式", ui.primary, ui.tint) : null;
+        pageHeader("概览", "", demoBadge, circleButton("refresh", "刷新概览", this::refresh));
+
         Nas.Device device = home == null ? null : home.device;
-        LinearLayout hero = ui.row();
-        hero.setMinimumHeight(ui.dp(149));
-        hero.setBackground(ui.gradient(0xFF2536A6, 0xFF586AF1, 23));
-        ui.padding(hero, 16, 14, 2, 14);
+        LinearLayout hero = ui.card();
+        ui.padding(hero, 14, 14, 16, 14);
+        LinearLayout heroRow = ui.row();
+        heroRow.addView(new Graphics.NasArt(this, ui.dark), new LinearLayout.LayoutParams(ui.dp(72), ui.dp(60)));
+        ui.space(heroRow, 12);
         LinearLayout info = ui.vertical();
-        TextView online = ui.badge(demo ? "演示模式" : "● 已连接", 0xFFD6FFF3, 0x3738EAC2);
-        info.addView(online, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-        ui.gap(info, 10);
-        ui.add(info, ui.one(device == null ? (server == null ? "Home NAS" : server.getHost()) : device.name,
-                25, Ui.WHITE, true));
+        String hostName = device == null ? (server == null ? "Home NAS" : server.getHost()) : device.name;
+        ui.add(info, ui.one(hostName, 20, ui.ink, true));
         ui.gap(info, 5);
+        LinearLayout statusLine = ui.row();
+        View dot = new View(this);
+        dot.setBackground(ui.round(ui.green, 4));
+        statusLine.addView(dot, new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)));
+        ui.space(statusLine, 6);
+        String statusText = demo ? "演示模式" : "在线";
+        if (device != null && device.temperatureC >= 0) statusText += " · " + device.temperatureC + "°C";
+        statusLine.addView(ui.one(statusText, 13, ui.green, true), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        ui.add(info, statusLine);
+
         String model = device == null ? "" : device.model;
         String version = device == null ? "" : device.version;
         if (!version.isEmpty() && !version.startsWith("DSM ")) version = "DSM " + version;
-        String description = join(model, version);
-        if (device != null && !device.uptime.isEmpty()) description = join(description, "运行 " + device.uptime);
-        if (device != null && device.temperatureC >= 0) description = join(description, device.temperatureC + "°C");
-        if (!description.isEmpty()) ui.add(info, ui.text(description, 12, 0xFFE2E9FF, false));
-        ui.weighted(hero, info);
-        hero.addView(new Graphics.NasArt(this), new LinearLayout.LayoutParams(ui.dp(compactWidth() ? 110 : 145), ui.dp(117)));
+        String meta = join(model, version);
+        if (device != null && !device.uptime.isEmpty()) meta = join(meta, "已运行 " + device.uptime);
+        if (!meta.isEmpty()) {
+            ui.gap(info, 4);
+            ui.add(info, ui.one(meta, 12, ui.quiet, false));
+        }
+        ui.weighted(heroRow, info);
+        ui.add(hero, heroRow);
         ui.add(body, hero);
-        ui.gap(body, 13);
+        ui.gap(body, 12);
+
         renderMonitoring();
         ui.gap(body, 12);
 
-        LinearLayout stats = ui.row();
         List<Nas.StorageVolume> volumes = resolvedVolumes();
-        Nas.StorageVolume primaryVolume = null;
-        for (Nas.StorageVolume volume : volumes) {
-            if (volume.totalBytes > 0 && volume.freeBytes >= 0 && volume.freeBytes <= volume.totalBytes) {
-                primaryVolume = volume;
-                break;
-            }
-        }
-        long used = primaryVolume == null ? 0 : primaryVolume.totalBytes - primaryVolume.freeBytes;
-        int percentage = primaryVolume == null ? -1 : (int) Math.round(100.0 * used / primaryVolume.totalBytes);
-        String storageSummary = primaryVolume == null ? "容量待获取"
-                : (volumes.size() > 1 ? volumes.size() + " 个存储卷 · " : "") + primaryVolume.name + " " + size(used) + " / " + size(primaryVolume.totalBytes);
-        LinearLayout storage = stat("存储卷", percentage < 0 ? "—" : percentage + "%",
-                storageSummary, "nas", ui.primary, ui.tint, () -> openFolder(""));
-        if (percentage >= 0) meter(storage, percentage, ui.tint, ui.solid);
-
-        List<Nas.Container> items = home == null ? null : home.containers;
-        int running = 0;
-        if (items != null) for (Nas.Container item : items) if (item.running) running++;
-        LinearLayout services = stat("容器运行", items == null ? "—" : running + " / " + items.size(),
-                items == null ? (nas.dockerAvailable() ? "容器状态待获取" : "套件接口不可用") : "运行中 / 容器总数",
-                "box", ui.green, ui.greenBg, () -> { dockerSection = CONTAINERS; navigate(DOCKER); });
-        if (items != null && !items.isEmpty()) meter(services, (100 * running) / items.size(), ui.greenBg, ui.green);
-        stats.setGravity(Gravity.TOP);
-        ui.weighted(stats, storage);
-        ui.space(stats, 10);
-        ui.weighted(stats, services);
-        ui.add(body, stats);
-        ui.gap(body, 12);
-
         renderStorageAndDisks(volumes);
 
-        section("共享文件夹", "打开文件", () -> openFolder(""));
+        List<Nas.Container> items = home == null ? null : home.containers;
+        if (nas.dockerAvailable() || (items != null && !items.isEmpty())) {
+            LinearLayout dockerCard = ui.card();
+            LinearLayout row = ui.row();
+            ui.padding(row, 14, 12, 14, 12);
+            row.addView(ui.squircle("box", 0xFF3A9BFF, 0xFF0066EE), new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
+            ui.space(row, 12);
+            LinearLayout labelCol = ui.vertical();
+            ui.add(labelCol, ui.text("容器服务", 15, ui.ink, true));
+            ui.gap(labelCol, 2);
+            int running = 0;
+            if (items != null) for (Nas.Container item : items) if (item.running) running++;
+            String sub = items == null ? (nas.dockerAvailable() ? "状态待获取" : "套件接口不可用")
+                    : running + " 个运行中 · 共 " + items.size() + " 个";
+            ui.add(labelCol, ui.one(sub, 12, ui.quiet, false));
+            ui.weighted(row, labelCol);
+            if (items != null) {
+                row.addView(ui.pillBadge(running + " / " + items.size(), ui.green, ui.greenBg),
+                        new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+                ui.space(row, 6);
+            }
+            row.addView(ui.icon("chevron", ui.faint, .65f), new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+            ui.tappable(row, Color.TRANSPARENT, 0, 22, () -> { dockerSection = CONTAINERS; navigate(DOCKER); });
+            ui.add(dockerCard, row);
+            ui.add(body, dockerCard);
+            ui.gap(body, 14);
+        }
+
+        section("共享文件夹", "全部", () -> openFolder(""));
         if (home == null) availability("暂无共享文件夹", "folder");
         else if (!home.fileError.isEmpty()) callout(body, home.fileError, true);
         else if (home.shares.entries.isEmpty()) emptyCard("folder", "当前账号没有可访问的共享文件夹");
         else {
             LinearLayout card = ui.card();
             for (int index = 0; index < Math.min(home.shares.entries.size(), 4); index++) {
-                if (index != 0) ui.line(card);
+                if (index != 0) ui.insetLine(card, 64);
                 Nas.Entry entry = home.shares.entries.get(index);
-                fileRow(card, entry, "共享文件夹", false, index, () -> openFolder(entry.path));
+                fileRow(card, entry, "共享文件夹", false, () -> openFolder(entry.path));
             }
             ui.add(body, card);
         }
+
         if (nas.powerControlAvailable()) {
-            ui.gap(body, 12);
+            ui.gap(body, 14);
             section("系统运维", "", null);
             LinearLayout ops = ui.card();
-            settingRow(ops, "settings", "电源控制", "远程重启或关闭 NAS（需二次确认）", this::powerControlDialog);
+            squircleRow(ops, "power", 0xFFFF6B4A, 0xFFFF3B30, "电源控制", "远程重启或关闭 NAS（需二次确认）", "", this::powerControlDialog);
             ui.add(body, ops);
         }
         if (home != null && !home.containerError.isEmpty()) {
             ui.gap(body, 10);
-            callout(body, "容器状态暂不可用。 " + home.containerError, true);
+            callout(body, "容器状态暂不可用 · " + home.containerError, true);
         }
         if (home != null && loading) loadingRow(body);
+    }
+
+    private void renderMonitoring() {
+        LinearLayout gauges = ui.row();
+        gauges.setGravity(Gravity.TOP);
+
+        LinearLayout cpuCard = ui.card();
+        ui.padding(cpuCard, 14, 14, 14, 14);
+        cpuCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        ui.add(cpuCard, ui.one("处理器", 14, ui.ink, true));
+        ui.gap(cpuCard, 10);
+        cpuGauge = new Graphics.RingGauge(this, ui.cyan, ui.primary, ui.tint, ui.ink, ui.quiet);
+        cpuCard.addView(cpuGauge, new LinearLayout.LayoutParams(ui.dp(96), ui.dp(96)));
+        ui.gap(cpuCard, 8);
+        cpuCard.addView(ui.one("实时负载", 12, ui.quiet, false), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+
+        LinearLayout memCard = ui.card();
+        ui.padding(memCard, 14, 14, 14, 14);
+        memCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        ui.add(memCard, ui.one("内存", 14, ui.ink, true));
+        ui.gap(memCard, 10);
+        memoryGauge = new Graphics.RingGauge(this, 0xFF5EEAD4, ui.green, ui.greenBg, ui.ink, ui.quiet);
+        memCard.addView(memoryGauge, new LinearLayout.LayoutParams(ui.dp(96), ui.dp(96)));
+        ui.gap(memCard, 8);
+        memoryDetailText = ui.one("—", 12, ui.quiet, false);
+        memCard.addView(memoryDetailText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+
+        ui.weighted(gauges, cpuCard);
+        ui.space(gauges, 10);
+        ui.weighted(gauges, memCard);
+        ui.add(body, gauges);
+        ui.gap(body, 12);
+
+        LinearLayout netCard = ui.card();
+        ui.padding(netCard, 16, 14, 16, 14);
+        LinearLayout netHead = ui.row();
+        ui.weighted(netHead, ui.text("网络", 15, ui.ink, true));
+        receiveRateText = ui.numeric("↓ —", 13, ui.primary, true);
+        sendRateText = ui.numeric("↑ —", 13, ui.green, true);
+        netHead.addView(receiveRateText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        ui.space(netHead, 10);
+        netHead.addView(sendRateText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        ui.add(netCard, netHead);
+        ui.gap(netCard, 6);
+        networkWave = new Graphics.WaveChart(this, ui.cyan, ui.dark ? 0x4564D2FF : 0x3D32ADE6);
+        netCard.addView(networkWave, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(66)));
+
+        usageStatusText = ui.text("", 12, ui.quiet, false);
+        ui.padding(usageStatusText, 0, 6, 0, 0);
+        ui.add(netCard, usageStatusText);
+
+        if (home == null || home.network == null || home.network.isEmpty()) {
+            ui.gap(netCard, 8);
+            ui.line(netCard);
+            ui.gap(netCard, 8);
+            String note = home == null ? "正在读取网口地址"
+                    : home.networkError.isEmpty() ? "未发现有 IP 地址的网口" : "网口地址暂不可用 · " + home.networkError;
+            ui.add(netCard, ui.text(note, 12, ui.quiet, false));
+        } else {
+            ui.gap(netCard, 8);
+            ui.line(netCard);
+            for (Nas.NetworkInterface link : home.network) {
+                ui.gap(netCard, 8);
+                LinearLayout row = ui.row();
+                ui.weighted(row, ui.one(link.name, 13, ui.quiet, true));
+                row.addView(ui.numeric(String.join(" · ", link.addresses), 13, ui.ink, true),
+                        new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+                ui.add(netCard, row);
+                if (!link.details.isEmpty()) {
+                    ui.gap(netCard, 2);
+                    ui.add(netCard, ui.one(link.details, 11, ui.faint, false));
+                }
+            }
+        }
+        ui.add(body, netCard);
+        updateUsageViews();
+    }
+
+    private void updateUsageViews() {
+        UsageReading reading = home == null ? null : home.usage;
+        Nas.Usage usage = reading == null ? null : reading.value;
+        int cpu = usage == null ? -1 : usage.cpuPercent;
+        int mem = usage == null ? -1 : usage.memoryPercent;
+        long memUsed = usage == null ? -1 : usage.memoryUsedBytes;
+        long memTotal = usage != null && usage.memoryTotalBytes > 0 ? usage.memoryTotalBytes
+                : (home != null && home.device != null ? home.device.memoryTotalBytes : -1);
+        long receive = usage == null ? -1 : usage.receiveBytesPerSecond;
+        long send = usage == null ? -1 : usage.sendBytesPerSecond;
+
+        if (cpuGauge != null) cpuGauge.setProgress(cpu, cpu < 0 ? "—" : cpu + "%", "");
+        if (memoryGauge != null) memoryGauge.setProgress(mem, mem < 0 ? "—" : mem + "%", "");
+        if (memoryDetailText != null) {
+            String memDetail = memUsed >= 0 && memTotal > 0 ? size(memUsed) + " / " + size(memTotal)
+                    : memTotal > 0 ? "总内存 " + size(memTotal) : "内存明细待获取";
+            memoryDetailText.setText(memDetail);
+        }
+        if (receiveRateText != null) receiveRateText.setText("↓ " + (receive < 0 ? "—" : size(receive) + "/s"));
+        if (sendRateText != null) sendRateText.setText("↑ " + (send < 0 ? "—" : size(send) + "/s"));
+        if (networkWave != null) networkWave.setSamples(networkSamples);
+        if (usageStatusText != null) {
+            String status = reading == null ? "正在读取处理器占用与网络速率" : reading.error;
+            if (status.isEmpty() && cpu < 0 && mem < 0 && receive < 0 && send < 0) status = "DSM 暂未返回监控数据";
+            usageStatusText.setText(status);
+            usageStatusText.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
+        }
     }
 
     private List<Nas.StorageVolume> resolvedVolumes() {
@@ -891,226 +1050,150 @@ public final class MainActivity extends Activity {
     private void renderStorageAndDisks(List<Nas.StorageVolume> volumes) {
         List<Nas.DiskInfo> disks = home != null && home.storage != null ? home.storage.disks : java.util.Collections.emptyList();
         if (volumes.isEmpty() && disks.isEmpty()) return;
-        section("存储与硬盘", "", null);
+
         LinearLayout card = ui.card();
-        ui.padding(card, 14, 13, 14, 13);
-        for (int index = 0; index < volumes.size(); index++) {
-            if (index > 0) {
-                ui.gap(card, 10);
-                ui.line(card);
-                ui.gap(card, 10);
+        ui.padding(card, 16, 14, 16, 14);
+        long totalAll = 0, usedAll = 0;
+        for (Nas.StorageVolume v : volumes) {
+            if (v.totalBytes > 0 && v.freeBytes >= 0 && v.freeBytes <= v.totalBytes) {
+                totalAll += v.totalBytes;
+                usedAll += (v.totalBytes - v.freeBytes);
             }
+        }
+        LinearLayout header = ui.row();
+        ui.weighted(header, ui.text("储存空间", 15, ui.ink, true));
+        if (totalAll > 0) {
+            header.addView(ui.numeric(size(usedAll) + " / " + size(totalAll), 13, ui.quiet, true),
+                    new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        }
+        ui.add(card, header);
+
+        if (totalAll > 0) {
+            ui.gap(card, 10);
+            int[] palette = {ui.primary, ui.purple, ui.warm, ui.cyan};
+            float[] ratios = new float[volumes.size()];
+            int[] colors = new int[volumes.size()];
+            for (int i = 0; i < volumes.size(); i++) {
+                Nas.StorageVolume v = volumes.get(i);
+                long used = (v.totalBytes > 0 && v.freeBytes >= 0 && v.freeBytes <= v.totalBytes)
+                        ? (v.totalBytes - v.freeBytes) : 0;
+                ratios[i] = (float) used / totalAll;
+                colors[i] = v.healthy ? palette[i % palette.length] : ui.danger;
+            }
+            Graphics.StorageBar bar = new Graphics.StorageBar(this);
+            bar.setSegments(ratios, colors, ui.fieldBg, ui.surfaceSolid);
+            card.addView(bar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(10)));
+        }
+
+        for (int index = 0; index < volumes.size(); index++) {
+            ui.gap(card, index == 0 ? 12 : 8);
             Nas.StorageVolume volume = volumes.get(index);
-            LinearLayout header = ui.row();
-            String label = join(volume.name, volume.fileSystem);
-            ui.weighted(header, ui.text(label, 14, ui.ink, true));
-            header.addView(ui.badge(volume.status, volume.healthy ? ui.green : ui.danger,
-                    volume.healthy ? ui.greenBg : ui.dangerBg), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-            ui.add(card, header);
+            LinearLayout volRow = ui.row();
+            View dot = new View(this);
+            int[] palette = {ui.primary, ui.purple, ui.warm, ui.cyan};
+            dot.setBackground(ui.round(volume.healthy ? palette[index % palette.length] : ui.danger, 4));
+            volRow.addView(dot, new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)));
+            ui.space(volRow, 8);
+            ui.weighted(volRow, ui.one(join(volume.name, volume.fileSystem), 13, ui.ink, true));
             if (volume.totalBytes > 0 && volume.freeBytes >= 0 && volume.freeBytes <= volume.totalBytes) {
                 long used = volume.totalBytes - volume.freeBytes;
                 int percent = (int) Math.round(100.0 * used / volume.totalBytes);
-                ui.gap(card, 5);
-                ui.add(card, ui.text("已用 " + size(used) + " / " + size(volume.totalBytes)
-                        + "（可用 " + size(volume.freeBytes) + " · " + percent + "%）", 12, ui.quiet, false));
-                meter(card, percent, ui.tint, volume.healthy ? ui.solid : ui.danger);
+                volRow.addView(ui.numeric(percent + "% · 余 " + size(volume.freeBytes), 12, ui.quiet, false),
+                        new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+                ui.space(volRow, 6);
             }
+            volRow.addView(ui.pillBadge(volume.status, volume.healthy ? ui.green : ui.danger,
+                    volume.healthy ? ui.greenBg : ui.dangerBg), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+            ui.add(card, volRow);
         }
+
         if (!disks.isEmpty()) {
-            if (!volumes.isEmpty()) {
-                ui.gap(card, 12);
-                ui.line(card);
-                ui.gap(card, 12);
-            }
-            ui.add(card, ui.text("硬盘状态", 14, ui.ink, true));
-            for (Nas.DiskInfo disk : disks) {
-                ui.gap(card, 6);
-                LinearLayout row = ui.row();
-                String left = join(disk.name, disk.model);
-                ui.weighted(row, ui.text(left, 13, ui.ink, false));
-                String badgeText = disk.temperatureC >= 0 ? disk.temperatureC + "°C · " + disk.status : disk.status;
-                row.addView(ui.badge(badgeText, disk.healthy ? ui.green : ui.danger,
-                        disk.healthy ? ui.greenBg : ui.dangerBg), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-                ui.add(card, row);
+            ui.gap(card, 12);
+            ui.line(card);
+            ui.gap(card, 10);
+            ui.add(card, ui.text("硬盘健康", 13, ui.quiet, true));
+            ui.gap(card, 8);
+            for (int i = 0; i < disks.size(); i += 2) {
+                if (i > 0) ui.gap(card, 8);
+                LinearLayout pair = ui.row();
+                ui.weighted(pair, diskPill(disks.get(i)));
+                ui.space(pair, 8);
+                if (i + 1 < disks.size()) ui.weighted(pair, diskPill(disks.get(i + 1)));
+                else pair.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+                ui.add(card, pair);
             }
         }
         ui.add(body, card);
         ui.gap(body, 12);
     }
 
-    private void renderMonitoring() {
-        LinearLayout card = ui.card();
-        ui.padding(card, 14, 13, 14, 13);
-        LinearLayout cpu = ui.row();
-        ui.weighted(cpu, ui.text("处理器占用", 14, ui.ink, true));
-        cpuUsageText = ui.text("—", 22, ui.primary, true);
-        cpu.addView(cpuUsageText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-        ui.add(card, cpu);
-        ui.gap(card, 7);
-        cpuUsageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        cpuUsageBar.setMax(100);
-        cpuUsageBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.solid));
-        cpuUsageBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(ui.tint));
-        cpuUsageBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        card.addView(cpuUsageBar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(6)));
-
-        ui.gap(card, 12);
-        LinearLayout mem = ui.row();
-        ui.weighted(mem, ui.text("内存占用", 14, ui.ink, true));
-        memoryUsageText = ui.text("—", 18, ui.primary, true);
-        mem.addView(memoryUsageText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-        ui.add(card, mem);
-        memoryDetailText = ui.text("", 12, ui.quiet, false);
-        ui.add(card, memoryDetailText);
-        ui.gap(card, 6);
-        memoryUsageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        memoryUsageBar.setMax(100);
-        memoryUsageBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.green));
-        memoryUsageBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(ui.greenBg));
-        memoryUsageBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        card.addView(memoryUsageBar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(6)));
-
-        ui.gap(card, 12);
-        ui.line(card);
-        ui.gap(card, 12);
-        ui.add(card, ui.text("网络信息", 14, ui.ink, true));
-        ui.gap(card, 8);
-        LinearLayout rates = ui.row();
-        rates.setGravity(Gravity.TOP);
-        LinearLayout receive = ui.vertical();
-        LinearLayout send = ui.vertical();
-        ui.add(receive, ui.text("接收速率", 12, ui.quiet, false));
-        ui.add(send, ui.text("发送速率", 12, ui.quiet, false));
-        receiveRateText = ui.text("—", 16, ui.ink, true);
-        sendRateText = ui.text("—", 16, ui.ink, true);
-        ui.add(receive, receiveRateText);
-        ui.add(send, sendRateText);
-        ui.weighted(rates, receive);
-        ui.space(rates, 8);
-        ui.weighted(rates, send);
-        ui.add(card, rates);
-
-        usageStatusText = ui.text("", 12, ui.quiet, false);
-        ui.padding(usageStatusText, 0, 7, 0, 0);
-        ui.add(card, usageStatusText);
-        ui.gap(card, 10);
-        if (home == null || home.network == null || home.network.isEmpty()) {
-            String note = home == null ? "正在读取网口地址"
-                    : home.networkError.isEmpty() ? "未发现有 IP 地址的网口" : "网口地址暂不可用 · " + home.networkError;
-            ui.add(card, ui.text(note, 12, ui.quiet, false));
-        } else {
-            ui.add(card, ui.text("网口 IP", 12, ui.quiet, false));
-            for (Nas.NetworkInterface link : home.network) {
-                ui.gap(card, 4);
-                ui.add(card, ui.text(join(link.name, String.join(" · ", link.addresses)), 13, ui.ink, false));
-                if (!link.details.isEmpty()) {
-                    ui.add(card, ui.text(link.details, 11, ui.quiet, false));
-                }
-            }
-        }
-        ui.add(body, card);
-        updateUsageViews();
-    }
-
-    private void updateUsageViews() {
-        UsageReading reading = home == null ? null : home.usage;
-        Nas.Usage usage = reading == null ? null : reading.value;
-        int cpu = usage == null ? -1 : usage.cpuPercent;
-        int mem = usage == null ? -1 : usage.memoryPercent;
-        long memUsed = usage == null ? -1 : usage.memoryUsedBytes;
-        long memTotal = usage != null && usage.memoryTotalBytes > 0 ? usage.memoryTotalBytes
-                : (home != null && home.device != null ? home.device.memoryTotalBytes : -1);
-        long receive = usage == null ? -1 : usage.receiveBytesPerSecond;
-        long send = usage == null ? -1 : usage.sendBytesPerSecond;
-        cpuUsageText.setText(cpu < 0 ? "—" : cpu + "%");
-        cpuUsageBar.setProgress(Math.max(0, cpu));
-        cpuUsageBar.setVisibility(cpu < 0 ? View.INVISIBLE : View.VISIBLE);
-        memoryUsageText.setText(mem < 0 ? "—" : mem + "%");
-        memoryUsageBar.setProgress(Math.max(0, mem));
-        memoryUsageBar.setVisibility(mem < 0 ? View.INVISIBLE : View.VISIBLE);
-        String memDetail = memUsed >= 0 && memTotal > 0 ? size(memUsed) + " / " + size(memTotal)
-                : memTotal > 0 ? "总内存 " + size(memTotal) : "";
-        memoryDetailText.setText(memDetail);
-        memoryDetailText.setVisibility(memDetail.isEmpty() ? View.GONE : View.VISIBLE);
-        receiveRateText.setText(receive < 0 ? "—" : size(receive) + "/s");
-        sendRateText.setText(send < 0 ? "—" : size(send) + "/s");
-        String status = reading == null ? "正在读取处理器占用与网络速率" : reading.error;
-        if (status.isEmpty() && cpu < 0 && mem < 0 && receive < 0 && send < 0) status = "DSM 暂未返回监控数据";
-        usageStatusText.setText(status);
-        usageStatusText.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
+    private View diskPill(Nas.DiskInfo disk) {
+        LinearLayout pill = ui.row();
+        pill.setBackground(ui.round(ui.fieldBg, 12));
+        ui.padding(pill, 10, 8, 10, 8);
+        pill.addView(ui.icon("disk", disk.healthy ? ui.green : ui.danger, .85f),
+                new LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)));
+        ui.space(pill, 6);
+        ui.weighted(pill, ui.one(disk.name, 12, ui.ink, true));
+        String badgeText = disk.temperatureC >= 0 ? disk.temperatureC + "°C" : disk.status;
+        pill.addView(ui.numeric(badgeText, 12, disk.healthy ? ui.green : ui.danger, true),
+                new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        return pill;
     }
 
     private void powerControlDialog() {
-        String[] options = {"重启 NAS", "关闭 NAS"};
-        dialog().setTitle("电源控制").setItems(options, (ignored, index) -> {
-            boolean reboot = index == 0;
-            String label = reboot ? "重启" : "关机";
-            confirm("确认" + label + " NAS？",
-                    "将立即向 DSM 发送" + label + "指令，当前所有文件传输与容器服务都会中断。",
-                    label, () -> mutate("正在发送" + label + "指令…", () -> nas.powerControl(reboot),
-                            null, "DSM 已接受" + label + "指令"));
-        }).setNegativeButton("取消", null).show();
-    }
-
-    private LinearLayout stat(String label, String value, String description, String icon, int color,
-                              int background, Runnable action) {
-        LinearLayout card = ui.card();
-        ui.tappable(card, ui.surface, ui.edge, 20, action);
-        ui.padding(card, 12, 12, 12, 12);
-        LinearLayout row = ui.row();
-        row.addView(ui.tile(icon, color, background), new LinearLayout.LayoutParams(ui.dp(31), ui.dp(31)));
-        ui.space(row, 6);
-        ui.weighted(row, ui.text(label, 12, ui.quiet, true));
-        ui.add(card, row);
-        ui.gap(card, 9);
-        ui.add(card, ui.one(value, 23, ui.ink, true));
-        ui.gap(card, 4);
-        ui.add(card, ui.text(description, 11, ui.quiet, false));
-        return card;
-    }
-
-    private void meter(LinearLayout card, int percent, int background, int foreground) {
-        ui.gap(card, 10);
-        View track = new View(this) {
-            private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-
-            @Override protected void onDraw(android.graphics.Canvas canvas) {
-                float radius = getHeight() / 2f;
-                paint.setColor(background);
-                canvas.drawRoundRect(0, 0, getWidth(), getHeight(), radius, radius, paint);
-                paint.setColor(foreground);
-                canvas.drawRoundRect(0, 0, getWidth() * percent / 100f, getHeight(), radius, radius, paint);
-            }
-        };
-        track.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        card.addView(track, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(5)));
+        List<SheetItem> items = new ArrayList<>();
+        items.add(new SheetItem("refresh", "重启 NAS", false, false, () -> confirm("确认重启 NAS？",
+                "将立即向 DSM 发送重启指令，当前所有文件传输与容器服务都会中断。", "重启", true,
+                () -> mutate("正在发送重启指令…", () -> nas.powerControl(true), null, "DSM 已接受重启指令"))));
+        items.add(new SheetItem("power", "关闭 NAS", true, false, () -> confirm("确认关机 NAS？",
+                "将立即向 DSM 发送关机指令，当前所有文件传输与容器服务都会中断。", "关机", true,
+                () -> mutate("正在发送关机指令…", () -> nas.powerControl(false), null, "DSM 已接受关机指令"))));
+        showActionSheet("电源控制", "远程管理 NAS 电源状态", items);
     }
 
     private void renderFiles() {
         boolean inFolder = !folder.isEmpty();
-        title("文件", starsOnly ? "收藏的文件与文件夹" : search.isEmpty() ? inFolder ? folder : "浏览 NAS 上的共享文件夹"
-                : "搜索 “" + search + "” · " + (inFolder ? folder : "全部共享文件夹"));
-        LinearLayout actions = ui.row();
-        if (inFolder || starsOnly || !search.isEmpty()) {
-            ui.iconButton(actions, "back", "返回上一级", ui.surface, this::onBackPressed);
-            ui.space(actions, 6);
-        }
-        ui.weighted(actions, ui.button(search.isEmpty() ? "搜索文件" : "修改搜索", false, this::searchDialog));
-        ui.space(actions, 6);
-        ui.iconButton(actions, "star", starsOnly ? "关闭收藏视图" : "打开收藏", starsOnly ? ui.tint : ui.surface, () -> {
+        String title = starsOnly ? "收藏" : !search.isEmpty() ? "搜索" : inFolder ? lastSegment(folder) : "文件";
+        ArrayList<View> tools = new ArrayList<>();
+        tools.add(circleButton(starsOnly ? "star-fill" : "star", starsOnly ? "关闭收藏" : "打开收藏", () -> {
             starsOnly = !starsOnly;
             search = "";
             fetchFiles(false);
-        });
+        }));
         if (inFolder && !starsOnly && search.isEmpty()) {
-            ui.space(actions, 6);
-            ui.iconButton(actions, "sort", "文件排序", ui.surface, this::sortDialog);
-            ui.space(actions, 6);
-            ui.iconButton(actions, "plus", "上传或新建文件夹", ui.tint, this::newFileDialog);
+            tools.add(circleButton("sort", "文件排序", this::sortDialog));
+            tools.add(circleButton("plus", "上传或新建", this::newFileDialog));
         }
-        ui.add(body, actions);
-        ui.gap(body, 13);
+        tools.add(circleButton("refresh", "刷新文件", this::refresh));
+        pageHeader(title, "", tools.toArray(new View[0]));
+
+        LinearLayout searchBar = ui.row();
+        searchBar.setMinimumHeight(ui.dp(44));
+        ui.padding(searchBar, 14, 8, 12, 8);
+        searchBar.setBackground(ui.glassDrawable(22));
+        ui.elevate(searchBar, 3);
+        searchBar.addView(ui.icon("search", ui.quiet, .80f), new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+        ui.space(searchBar, 8);
+        ui.weighted(searchBar, ui.one(search.isEmpty() ? "搜索共享文件夹或文件" : "搜索：" + search, 14,
+                search.isEmpty() ? ui.faint : ui.ink, !search.isEmpty()));
+        if (!search.isEmpty()) {
+            View clear = ui.icon("close", ui.quiet, .75f);
+            clear.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
+            ui.tappable(clear, Color.TRANSPARENT, 0, 12, () -> { search = ""; fetchFiles(false); });
+            searchBar.addView(clear, new LinearLayout.LayoutParams(ui.dp(28), ui.dp(28)));
+        }
+        ui.tappable(searchBar, ui.glassDrawable(22), 22, this::searchDialog);
+        ui.add(body, searchBar);
+        ui.gap(body, 12);
+
+        if (inFolder || starsOnly || !search.isEmpty()) {
+            renderBreadcrumbs();
+            ui.gap(body, 12);
+        }
+
         if (copyPlan != null) renderCopyPlan();
+
         if (starsOnly) {
             List<Nas.Entry> saved = new ArrayList<>();
             ArrayList<String> paths = new ArrayList<>(stars);
@@ -1121,7 +1204,7 @@ public final class MainActivity extends Activity {
                 saved.add(new Nas.Entry(path, path.substring(path.lastIndexOf('/') + 1),
                         stored.charAt(0) == 'D', -1, 0, 0, 0));
             }
-            if (saved.isEmpty()) emptyCard("star", "在文件菜单中添加收藏，方便下次打开");
+            if (saved.isEmpty()) emptyCard("star", "在文件菜单中添加收藏，方便下次快速打开");
             else fileList(saved, true, false);
             return;
         }
@@ -1136,21 +1219,70 @@ public final class MainActivity extends Activity {
                 callout(body, error, true);
             }
             if (more && !loading) {
-                ui.gap(body, 10);
+                ui.gap(body, 12);
                 if (search.isEmpty()) ui.add(body, ui.button("加载更多", false, () -> fetchFiles(true)));
-                else callout(body, "已显示前 200 条结果。可缩小搜索范围查找其他文件。", false);
+                else callout(body, "已显示前 200 条结果，可缩小搜索范围查找其他文件。", false);
             }
         }
+    }
+
+    private void renderBreadcrumbs() {
+        HorizontalScrollView hScroll = new HorizontalScrollView(this);
+        hScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = ui.row();
+        addCrumb(row, "共享目录", folder.isEmpty() && !starsOnly && search.isEmpty(), () -> {
+            starsOnly = false;
+            search = "";
+            openFolder("");
+        });
+        if (!folder.isEmpty()) {
+            String[] parts = folder.split("/");
+            StringBuilder acc = new StringBuilder();
+            for (int i = 0; i < parts.length; i++) {
+                if (parts[i].isEmpty()) continue;
+                acc.append('/').append(parts[i]);
+                String target = acc.toString();
+                boolean current = i == parts.length - 1 && !starsOnly && search.isEmpty();
+                row.addView(ui.text(" › ", 13, ui.faint, false));
+                addCrumb(row, parts[i], current, () -> {
+                    starsOnly = false;
+                    search = "";
+                    openFolder(target);
+                });
+            }
+        }
+        if (starsOnly) {
+            row.addView(ui.text(" › ", 13, ui.faint, false));
+            addCrumb(row, "收藏", true, () -> { });
+        } else if (!search.isEmpty()) {
+            row.addView(ui.text(" › ", 13, ui.faint, false));
+            addCrumb(row, "搜索结果", true, () -> { });
+        }
+        hScroll.addView(row);
+        ui.add(body, hScroll);
+    }
+
+    private void addCrumb(LinearLayout row, String label, boolean current, Runnable action) {
+        TextView tv = ui.one(label, 13, current ? ui.ink : ui.primary, current);
+        ui.padding(tv, 8, 5, 8, 5);
+        if (!current) ui.tappable(tv, Color.TRANSPARENT, 0, 10, action);
+        else tv.setBackground(ui.round(ui.fieldBg, 10));
+        row.addView(tv, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+    }
+
+    private static String lastSegment(String path) {
+        int idx = path.lastIndexOf('/');
+        return idx >= 0 && idx < path.length() - 1 ? path.substring(idx + 1) : path;
     }
 
     private void renderCopyPlan() {
         CopyPlan plan = copyPlan;
         LinearLayout card = ui.card();
-        ui.padding(card, 12, 12, 12, 12);
+        ui.padding(card, 14, 14, 14, 14);
         ui.add(card, ui.text((plan.move ? "移动 " : "复制 ") + plan.source.name, 15, ui.ink, true));
-        ui.gap(card, 5);
-        ui.add(card, ui.text("浏览至目标文件夹后，在此确认。遇到同名文件时保留原文件。", 13, ui.quiet, false));
-        ui.gap(card, 8);
+        ui.gap(card, 4);
+        ui.add(card, ui.text("浏览至目标文件夹后在此确认，遇到同名项目保留原文件。", 13, ui.quiet, false));
+        ui.gap(card, 10);
         LinearLayout row = ui.row();
         ui.weighted(row, ui.button("取消", false, () -> { copyPlan = null; render(0); }));
         String destination = folder;
@@ -1172,13 +1304,13 @@ public final class MainActivity extends Activity {
     private void fileList(List<Nas.Entry> entries, boolean showPath, boolean shares) {
         LinearLayout card = ui.card();
         for (int index = 0; index < entries.size(); index++) {
-            if (index > 0) ui.line(card);
+            if (index > 0) ui.insetLine(card, 64);
             Nas.Entry entry = entries.get(index);
             String details;
             if (showPath) details = entry.path;
             else if (shares) details = "共享文件夹";
             else details = join(entry.folder ? "文件夹" : size(entry.size), date(entry.modified));
-            fileRow(card, entry, details, true, index, () -> {
+            fileRow(card, entry, details, true, () -> {
                 if (entry.folder) openFolder(entry.path);
                 else preview(entry);
             });
@@ -1186,27 +1318,25 @@ public final class MainActivity extends Activity {
         ui.add(body, card);
     }
 
-    private void fileRow(LinearLayout card, Nas.Entry entry, String details, boolean menu, int index, Runnable action) {
+    private void fileRow(LinearLayout card, Nas.Entry entry, String details, boolean menu, Runnable action) {
         LinearLayout row = ui.row();
         LinearLayout content = ui.row();
-        content.setMinimumHeight(ui.dp(63));
-        ui.padding(content, 11, 7, menu ? 1 : 11, 7);
-        ui.tappable(content, Color.TRANSPARENT, 0, 12, action);
+        content.setMinimumHeight(ui.dp(62));
+        ui.padding(content, 14, 8, menu ? 2 : 14, 8);
+        ui.tappable(content, Color.TRANSPARENT, 0, 14, action);
         if (menu) content.setOnLongClickListener(ignored -> { fileMenu(entry); return true; });
-        String symbol = entry.folder ? "folder" : PreviewProvider.mime(entry.name).startsWith("image/") ? "image" : "file";
-        int color = index % 3 == 1 ? ui.green : index % 3 == 2 ? ui.warm : ui.primary;
-        int background = index % 3 == 1 ? ui.greenBg : index % 3 == 2 ? ui.warmBg : ui.tint;
-        content.addView(ui.tile(symbol, color, background), new LinearLayout.LayoutParams(ui.dp(43), ui.dp(43)));
+        content.addView(new Graphics.AppleFileIcon(this, entry.folder, entry.name, ui.dark),
+                new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
         ui.space(content, 10);
         LinearLayout info = ui.vertical();
         ui.add(info, ui.one(entry.name, 15, ui.ink, true));
         if (!details.isEmpty()) {
-            ui.gap(info, 4);
+            ui.gap(info, 3);
             ui.add(info, ui.one(details, 12, ui.quiet, false));
         }
         ui.weighted(content, info);
         if (!menu) content.addView(ui.icon("chevron", ui.faint, .65f),
-                new LinearLayout.LayoutParams(ui.dp(23), ui.dp(23)));
+                new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
         ui.weighted(row, content);
         if (menu) ui.iconButton(row, "dots", entry.name + " 的更多操作", Color.TRANSPARENT, () -> fileMenu(entry));
         ui.add(card, row);
@@ -1216,7 +1346,7 @@ public final class MainActivity extends Activity {
         LinearLayout form = form();
         EditText input = input(form, "文件名", "可用 * 和 ? 匹配", PLAIN, search);
         String scope = folder.isEmpty() ? "搜索所有可访问的共享文件夹" : "搜索 " + folder + " 及其子目录";
-        ui.gap(form, 9);
+        ui.gap(form, 8);
         ui.add(form, ui.text(scope, 13, ui.quiet, false));
         formDialog("搜索文件", form, "搜索", dialog -> {
             String query = value(input).trim();
@@ -1231,66 +1361,64 @@ public final class MainActivity extends Activity {
     private void sortDialog() {
         String[] choices = {"名称 A–Z", "名称 Z–A", "最近修改优先", "文件大小从大到小"};
         int current = "size".equals(sort) ? 3 : "mtime".equals(sort) ? 2 : descending ? 1 : 0;
-        dialog().setTitle("文件排序").setSingleChoiceItems(choices, current, (prompt, index) -> {
-            prompt.dismiss();
-            sort = index == 2 ? "mtime" : index == 3 ? "size" : "name";
-            descending = index > 0;
-            fetchFiles(false);
-        }).setNegativeButton("取消", null).show();
+        List<SheetItem> items = new ArrayList<>();
+        for (int i = 0; i < choices.length; i++) {
+            final int index = i;
+            items.add(new SheetItem("sort", choices[i], false, i == current, () -> {
+                sort = index == 2 ? "mtime" : index == 3 ? "size" : "name";
+                descending = index > 0;
+                fetchFiles(false);
+            }));
+        }
+        showActionSheet("文件排序", "", items);
     }
 
     private void newFileDialog() {
         if (folder.isEmpty() || busy) return;
-        dialog().setTitle("添加到当前文件夹").setItems(new String[]{"上传文件", "新建文件夹"}, (window, index) -> {
-            if (index == 0) chooseUpload();
-            else nameDialog("新建文件夹", "", name -> {
-                String target = folder;
-                mutate("正在创建…", () -> nas.mkdir(target, name), null, "文件夹已创建");
-            });
-        }).setNegativeButton("取消", null).show();
+        List<SheetItem> items = new ArrayList<>();
+        items.add(new SheetItem("upload", "上传文件", false, false, this::chooseUpload));
+        items.add(new SheetItem("folder", "新建文件夹", false, false, () -> nameDialog("新建文件夹", "", name -> {
+            String target = folder;
+            mutate("正在创建…", () -> nas.mkdir(target, name), null, "文件夹已创建");
+        })));
+        showActionSheet("添加到当前文件夹", folder, items);
     }
 
     private void fileMenu(Nas.Entry entry) {
-        ArrayList<String> labels = new ArrayList<>();
-        ArrayList<Runnable> actions = new ArrayList<>();
-        addAction(labels, actions, entry.folder ? "打开文件夹" : "预览文件", () -> {
+        List<SheetItem> items = new ArrayList<>();
+        items.add(new SheetItem(entry.folder ? "folder" : "eye", entry.folder ? "打开文件夹" : "预览文件", false, false, () -> {
             if (entry.folder) openFolder(entry.path); else preview(entry);
-        });
-        if (!entry.folder) addAction(labels, actions, "下载到手机", () -> chooseDownload(entry));
+        }));
+        if (!entry.folder) items.add(new SheetItem("download", "下载到手机", false, false, () -> chooseDownload(entry)));
         boolean starred = stars.contains(starId(entry));
-        addAction(labels, actions, starred ? "取消收藏" : "添加收藏", () -> {
+        items.add(new SheetItem(starred ? "star-fill" : "star", starred ? "取消收藏" : "添加收藏", false, false, () -> {
             if (starred) stars.remove(starId(entry));
             else stars.add(starId(entry));
             saveStars();
             if (starsOnly) render(scroll.getScrollY());
             toast(starred ? "已取消收藏" : "已添加收藏");
-        });
-        if (!demo) addAction(labels, actions, "创建分享链接", () -> shareDialog(entry));
+        }));
+        if (!demo) items.add(new SheetItem("share", "创建分享链接", false, false, () -> shareDialog(entry)));
         if (!DemoNas.parent(entry.path).isEmpty()) {
-            addAction(labels, actions, "重命名", () -> nameDialog("重命名", entry.name, name -> {
+            items.add(new SheetItem("edit", "重命名", false, false, () -> nameDialog("重命名", entry.name, name -> {
                 if (entry.name.equals(name)) return;
                 mutate("正在重命名…", () -> nas.rename(entry, name),
                         () -> moveStar(entry.path, DemoNas.parent(entry.path) + "/" + name), "重命名完成");
-            }));
-            addAction(labels, actions, "复制到…", () -> planCopy(entry, false));
-            addAction(labels, actions, "移动到…", () -> planCopy(entry, true));
-            addAction(labels, actions, "删除", () -> confirm("删除项目",
+            })));
+            items.add(new SheetItem("copy", "复制到…", false, false, () -> planCopy(entry, false)));
+            items.add(new SheetItem("move", "移动到…", false, false, () -> planCopy(entry, true)));
+            items.add(new SheetItem("trash", "删除", true, false, () -> confirm("删除项目",
                     (entry.folder ? "将请求 NAS 删除文件夹及其内容：" : "将请求 NAS 删除文件：") + entry.name,
-                    "删除", () -> mutate("正在删除…", () -> nas.delete(entry), () -> moveStar(entry.path, null), "删除完成")));
+                    "删除", true, () -> mutate("正在删除…", () -> nas.delete(entry),
+                            () -> moveStar(entry.path, null), "删除完成"))));
         }
-        dialog().setTitle(entry.name).setItems(labels.toArray(new String[0]),
-                (window, index) -> actions.get(index).run()).setNegativeButton("取消", null).show();
+        showActionSheet(entry.name, entry.folder ? "文件夹" : size(entry.size), items);
     }
 
     private void planCopy(Nas.Entry entry, boolean move) {
         copyPlan = new CopyPlan(entry, move);
         if (starsOnly || !search.isEmpty()) openFolder("");
         else render(0);
-    }
-
-    private static void addAction(List<String> labels, List<Runnable> actions, String label, Runnable action) {
-        labels.add(label);
-        actions.add(action);
     }
 
     private String starId(Nas.Entry entry) { return (entry.folder ? "D:" : "F:") + entry.path; }
@@ -1314,7 +1442,7 @@ public final class MainActivity extends Activity {
     private void shareDialog(Nas.Entry entry) {
         LinearLayout form = form();
         ui.add(form, ui.text("拥有链接的人可访问 “" + entry.name + "”。", 14, ui.quiet, false));
-        ui.gap(form, 13);
+        ui.gap(form, 12);
         EditText password = input(form, "访问密码（可选）", "最多 16 个字符", SECRET, "");
         password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         ui.gap(form, 11);
@@ -1340,21 +1468,25 @@ public final class MainActivity extends Activity {
     }
 
     private void showLink(String url) {
-        LinearLayout form = form();
+        LinearLayout content = ui.vertical();
         TextView text = ui.text(url, 14, ui.primary, false);
         text.setTextIsSelectable(true);
-        ui.add(form, text);
-        dialog().setTitle("分享链接已创建").setView(form)
-                .setNegativeButton("关闭", null)
-                .setNeutralButton("复制链接", (ignored, index) -> {
-                    android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    clipboard.setPrimaryClip(ClipData.newPlainText("NAS 分享链接", url));
-                    toast("链接已复制");
-                })
-                .setPositiveButton("分享", (ignored, index) -> {
-                    Intent intent = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url);
-                    startActivity(Intent.createChooser(intent, "分享链接"));
-                }).show();
+        ui.add(content, text);
+        ui.gap(content, 16);
+        LinearLayout actions = ui.row();
+        final Dialog[] holder = new Dialog[1];
+        ui.weighted(actions, ui.button("复制链接", false, () -> {
+            copyText("分享链接", url);
+            if (holder[0] != null) holder[0].dismiss();
+        }));
+        ui.space(actions, 8);
+        ui.weighted(actions, ui.button("分享", true, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            Intent intent = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url);
+            startActivity(Intent.createChooser(intent, "分享链接"));
+        }));
+        ui.add(content, actions);
+        holder[0] = showModalCard("分享链接已创建", content, true);
     }
 
     private void nameDialog(String title, String initial, Result<String> result) {
@@ -1483,15 +1615,26 @@ public final class MainActivity extends Activity {
         long cap = text ? 1024L * 1024 : 32 * MIB;
         if ((!image && !text && !pdf) || entry.size > cap) {
             String details = entry.size > cap ? "此文件较大，可下载到手机后打开。" : "可使用手机上的兼容应用打开此文件。";
-            AlertDialog.Builder dialog = dialog().setTitle(entry.name).setMessage(details)
-                    .setNegativeButton("关闭", null)
-                    .setPositiveButton("下载", (ignored, which) -> chooseDownload(entry));
-            if (entry.size <= cap) dialog.setNeutralButton("用其他应用打开", (ignored, which) -> {
-                Nas requested = nas;
-                operation("正在准备文件…", () -> prepare(requested, entry, cap, false, false, false),
-                        this::openWith);
-            });
-            dialog.show();
+            LinearLayout content = ui.vertical();
+            ui.add(content, ui.text(details, 14, ui.quiet, false));
+            ui.gap(content, 16);
+            LinearLayout actions = ui.row();
+            final Dialog[] holder = new Dialog[1];
+            if (entry.size <= cap) {
+                ui.weighted(actions, ui.button("其他应用", false, () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    Nas requested = nas;
+                    operation("正在准备文件…", () -> prepare(requested, entry, cap, false, false, false),
+                            this::openWith);
+                }));
+                ui.space(actions, 8);
+            }
+            ui.weighted(actions, ui.button("下载", true, () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                chooseDownload(entry);
+            }));
+            ui.add(content, actions);
+            holder[0] = showModalCard(entry.name, content, true);
             return;
         }
         Nas requested = nas;
@@ -1581,48 +1724,63 @@ public final class MainActivity extends Activity {
         ImageView view = new ImageView(this);
         view.setAdjustViewBounds(true);
         view.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int heightDp = Math.max(150, Math.min(getResources().getConfiguration().screenHeightDp - 245, 540));
+        int heightDp = Math.max(150, Math.min(getResources().getConfiguration().screenHeightDp - 260, 520));
         view.setMaxHeight(ui.dp(heightDp));
         view.setImageBitmap(bitmap);
         return view;
     }
 
     private void showImage(Nas.Entry entry, Bitmap bitmap) {
+        LinearLayout content = ui.vertical();
         ImageView image = previewImage(bitmap);
         image.setContentDescription(entry.name);
-        LinearLayout form = form();
-        ui.add(form, image);
-        dialog().setTitle(entry.name).setView(form).setNegativeButton("关闭", null)
-                .setPositiveButton("下载", (ignored, index) -> chooseDownload(entry)).show();
+        ui.add(content, image);
+        ui.gap(content, 16);
+        final Dialog[] holder = new Dialog[1];
+        ui.add(content, ui.button("下载到手机", true, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            chooseDownload(entry);
+        }));
+        holder[0] = showModalCard(entry.name, content, true);
     }
 
     private void showPdf(Nas.Entry entry, Preview prepared) {
-        LinearLayout form = form();
+        LinearLayout content = ui.vertical();
         ImageView image = previewImage(prepared.bitmap);
         image.setContentDescription(entry.name);
-        ui.add(form, image);
-        ui.gap(form, 11);
-        LinearLayout row = ui.row();
-        TextView label = ui.one("1 / " + prepared.pages, 13, ui.quiet, true);
+        ui.add(content, image);
+        ui.gap(content, 12);
+        LinearLayout pager = ui.row();
+        TextView label = ui.numeric("1 / " + prepared.pages, 13, ui.quiet, true);
         label.setGravity(Gravity.CENTER);
         final int[] selected = {0};
-        AlertDialog window = dialog().setTitle(entry.name).setView(form)
-                .setNegativeButton("关闭", null).setNeutralButton("其他应用", (ignored, index) -> openWith(prepared))
-                .setPositiveButton("下载", (ignored, index) -> chooseDownload(entry)).create();
+        final Dialog[] holder = new Dialog[1];
         Result<Integer> turn = target -> {
             if (busy || target < 0 || target >= prepared.pages) return;
             operation("正在读取 PDF…", () -> pdfPage(prepared.local, target), frame -> {
-                if (!window.isShowing()) return;
+                if (holder[0] == null || !holder[0].isShowing()) return;
                 selected[0] = target;
                 image.setImageBitmap(frame.bitmap);
                 label.setText((target + 1) + " / " + frame.count);
             });
         };
-        ui.weighted(row, ui.button("上一页", false, () -> turn.accept(selected[0] - 1)));
-        ui.weighted(row, label);
-        ui.weighted(row, ui.button("下一页", false, () -> turn.accept(selected[0] + 1)));
-        ui.add(form, row);
-        window.show();
+        ui.weighted(pager, ui.button("上一页", false, () -> turn.accept(selected[0] - 1)));
+        ui.weighted(pager, label);
+        ui.weighted(pager, ui.button("下一页", false, () -> turn.accept(selected[0] + 1)));
+        ui.add(content, pager);
+        ui.gap(content, 10);
+        LinearLayout actions = ui.row();
+        ui.weighted(actions, ui.button("其他应用", false, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            openWith(prepared);
+        }));
+        ui.space(actions, 8);
+        ui.weighted(actions, ui.button("下载", true, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            chooseDownload(entry);
+        }));
+        ui.add(content, actions);
+        holder[0] = showModalCard(entry.name, content, true);
     }
 
     private void openWith(Preview preview) {
@@ -1646,19 +1804,32 @@ public final class MainActivity extends Activity {
     }
 
     private void renderDocker() {
-        title("容器", "管理 Container Manager / Docker 中的服务");
-        LinearLayout tabs = ui.row();
-        ui.chip(tabs, "容器", dockerSection == CONTAINERS, () -> openDockerSection(CONTAINERS));
+        ArrayList<View> tools = new ArrayList<>();
+        if (dockerSection == IMAGES && nas.dockerImagesAvailable()) {
+            tools.add(circleButton("plus", "拉取镜像", this::pullImageDialog));
+        }
+        tools.add(circleButton("refresh", "刷新容器", this::refresh));
+        pageHeader("容器", "Container Manager / Docker", tools.toArray(new View[0]));
+
+        ArrayList<String> segLabels = new ArrayList<>();
+        ArrayList<Integer> segSections = new ArrayList<>();
+        segLabels.add("容器");
+        segSections.add(CONTAINERS);
         if (nas.dockerImagesAvailable()) {
-            ui.space(tabs, 7);
-            ui.chip(tabs, "本地镜像", dockerSection == IMAGES, () -> openDockerSection(IMAGES));
+            segLabels.add("本地镜像");
+            segSections.add(IMAGES);
         }
         if (nas.dockerProjectsAvailable()) {
-            ui.space(tabs, 7);
-            ui.chip(tabs, "Compose 项目", dockerSection == PROJECTS, () -> openDockerSection(PROJECTS));
+            segLabels.add("Compose");
+            segSections.add(PROJECTS);
         }
-        ui.add(body, tabs);
-        ui.gap(body, 13);
+        if (segLabels.size() > 1) {
+            int activeSeg = Math.max(0, segSections.indexOf(dockerSection));
+            ui.add(body, ui.segmented(segLabels.toArray(new String[0]), activeSeg,
+                    idx -> openDockerSection(segSections.get(idx))));
+            ui.gap(body, 14);
+        }
+
         if (!nas.dockerAvailable() && dockerSection == CONTAINERS) {
             emptyCard("box", "没有检测到容器接口。请在 DSM 检查 Container Manager 或 Docker 套件及账号权限。");
             return;
@@ -1681,25 +1852,25 @@ public final class MainActivity extends Activity {
             if (item.running) running++;
             if (item.status.equals("已停止")) stopped++;
         }
-        LinearLayout statuses = ui.card();
-        LinearLayout metrics = ui.row();
-        ui.padding(metrics, 13, 11, 13, 11);
-        metric(metrics, containers.size(), "所有容器", ui.primary);
-        metric(metrics, running, "运行中", ui.green);
-        metric(metrics, stopped, "已停止", ui.warm);
-        ui.add(statuses, metrics);
-        ui.add(body, statuses);
-        ui.gap(body, 13);
-
         LinearLayout filter = ui.row();
-        for (String option : new String[]{"全部", "运行中", "已停止"}) {
-            if (!"全部".equals(option)) ui.space(filter, 6);
-            ui.chip(filter, option, dockerFilter.equals(option), () -> { dockerFilter = option; render(0); });
+        String[] filterLabels = {"全部", "运行中", "已停止"};
+        int[] filterCounts = {containers.size(), running, stopped};
+        for (int i = 0; i < filterLabels.length; i++) {
+            String opt = filterLabels[i];
+            if (i > 0) ui.space(filter, 6);
+            ui.chip(filter, opt + " (" + filterCounts[i] + ")", dockerFilter.equals(opt),
+                    () -> { dockerFilter = opt; render(0); });
         }
-        ui.space(filter, 6);
-        ui.chip(filter, dockerSearch.isEmpty() ? "搜索" : "搜索: " + dockerSearch, !dockerSearch.isEmpty(), this::dockerSearchDialog);
+        ui.weighted(filter, new View(this));
+        filter.addView(circleButton("search", "搜索容器", this::dockerSearchDialog));
         ui.add(body, filter);
-        ui.gap(body, 11);
+        if (!dockerSearch.isEmpty()) {
+            ui.gap(body, 8);
+            LinearLayout activeSearch = ui.row();
+            ui.chip(activeSearch, "筛选: " + dockerSearch + " ×", true, () -> { dockerSearch = ""; render(0); });
+            ui.add(body, activeSearch);
+        }
+        ui.gap(body, 12);
 
         int visible = 0;
         String query = dockerSearch.toLowerCase(Locale.ROOT);
@@ -1710,47 +1881,35 @@ public final class MainActivity extends Activity {
                     && !(dockerFilter.equals("已停止") && item.status.equals("已停止"))) continue;
             if (!query.isEmpty() && !item.name.toLowerCase(Locale.ROOT).contains(query)
                     && !item.image.toLowerCase(Locale.ROOT).contains(query)) continue;
-            if (visible++ > 0) ui.line(list);
+            if (visible++ > 0) ui.insetLine(list, 64);
             LinearLayout row = ui.row();
-            row.setMinimumHeight(ui.dp(70));
-            ui.padding(row, 10, 8, 10, 8);
-            row.addView(ui.tile("box", ui.primary, ui.tint), new LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)));
-            ui.space(row, 9);
+            row.setMinimumHeight(ui.dp(66));
+            ui.padding(row, 14, 10, 14, 10);
+            row.addView(ui.squircle("box", item.running ? 0xFF3A9BFF : 0xFF8E8E93, item.running ? 0xFF0066EE : 0xFF636366),
+                    new LinearLayout.LayoutParams(ui.dp(38), ui.dp(38)));
+            ui.space(row, 12);
             LinearLayout info = ui.vertical();
             ui.add(info, ui.one(item.name, 15, ui.ink, true));
-            ui.gap(info, 4);
+            ui.gap(info, 3);
             ui.add(info, ui.one(item.image, 12, ui.quiet, false));
             ui.weighted(row, info);
-            ui.space(row, 5);
+            ui.space(row, 6);
             boolean isStopped = item.status.equals("已停止");
-            row.addView(ui.badge(item.status, item.running ? ui.green : isStopped ? ui.warm : ui.quiet,
-                    item.running ? ui.greenBg : isStopped ? ui.warmBg : ui.bg),
+            row.addView(ui.pillBadge(item.status, item.running ? ui.green : isStopped ? ui.warm : ui.quiet,
+                    item.running ? ui.greenBg : isStopped ? ui.warmBg : ui.fieldBg),
                     new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
             ui.space(row, 4);
-            row.addView(ui.icon("chevron", ui.faint, .67f), new LinearLayout.LayoutParams(ui.dp(19), ui.dp(21)));
-            ui.tappable(row, Color.TRANSPARENT, 0, 12, () -> containerDialog(item));
+            row.addView(ui.icon("chevron", ui.faint, .65f), new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+            ui.tappable(row, Color.TRANSPARENT, 0, 14, () -> containerDialog(item));
             ui.add(list, row);
         }
         if (visible == 0) emptyCard("box", "当前筛选条件下没有容器");
         else ui.add(body, list);
     }
 
-    private void metric(LinearLayout row, int value, String name, int color) {
-        LinearLayout tile = ui.vertical();
-        tile.setGravity(Gravity.CENTER);
-        TextView count = ui.one(String.valueOf(value), 25, color, true);
-        tile.addView(count, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
-        ui.gap(tile, 4);
-        TextView label = ui.text(name, 12, ui.quiet, false);
-        label.setGravity(Gravity.CENTER);
-        ui.add(tile, label);
-        ui.weighted(row, tile);
-    }
-
     private void renderImages() {
-        section("本地镜像", "拉取镜像", this::pullImageDialog);
         if (loading || !error.isEmpty() || images.isEmpty()) {
-            availability("没有找到本地镜像", "box");
+            availability("没有找到本地镜像，点击右上角 + 可拉取镜像。", "layers");
             return;
         }
         LinearLayout filter = ui.row();
@@ -1760,7 +1919,7 @@ public final class MainActivity extends Activity {
             ui.chip(filter, "清除", false, () -> { dockerSearch = ""; render(0); });
         }
         ui.add(body, filter);
-        ui.gap(body, 11);
+        ui.gap(body, 12);
 
         String query = dockerSearch.toLowerCase(Locale.ROOT);
         int visible = 0;
@@ -1768,47 +1927,50 @@ public final class MainActivity extends Activity {
         for (int index = 0; index < images.size(); index++) {
             String image = images.get(index);
             if (!query.isEmpty() && !image.toLowerCase(Locale.ROOT).contains(query)) continue;
-            if (visible++ > 0) ui.line(list);
+            if (visible++ > 0) ui.insetLine(list, 64);
             LinearLayout row = ui.row();
             row.setMinimumHeight(ui.dp(58));
-            ui.padding(row, 10, 7, 10, 7);
-            row.addView(ui.tile("box", ui.primary, ui.tint), new LinearLayout.LayoutParams(ui.dp(39), ui.dp(39)));
-            ui.space(row, 10);
-            ui.weighted(row, ui.text(image, 14, ui.ink, true));
-            ui.space(row, 4);
-            row.addView(ui.icon("chevron", ui.faint, .67f), new LinearLayout.LayoutParams(ui.dp(19), ui.dp(21)));
-            ui.tappable(row, Color.TRANSPARENT, 0, 12, () -> imageDialog(image));
+            ui.padding(row, 14, 8, 14, 8);
+            row.addView(ui.squircle("layers", 0xFF7B61FF, 0xFF5856D6), new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
+            ui.space(row, 12);
+            ui.weighted(row, ui.one(image, 14, ui.ink, true));
+            ui.space(row, 6);
+            row.addView(ui.icon("chevron", ui.faint, .65f), new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+            ui.tappable(row, Color.TRANSPARENT, 0, 14, () -> imageDialog(image));
             ui.add(list, row);
         }
-        if (visible == 0) emptyCard("box", "没有匹配的本地镜像");
+        if (visible == 0) emptyCard("layers", "没有匹配的本地镜像");
         else ui.add(body, list);
     }
 
     private void dockerSearchDialog() {
         LinearLayout form = form();
         EditText query = input(form, "搜索名称或镜像", "留空显示全部", PLAIN, dockerSearch);
-        AlertDialog window = dialog().setTitle("筛选容器与镜像").setView(form)
-                .setNegativeButton("取消", null)
-                .setNeutralButton("清除", (ignored, index) -> { dockerSearch = ""; render(0); })
-                .setPositiveButton("确定", null).create();
-        window.setOnShowListener(ignored -> window.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            dockerSearch = value(query).trim();
-            window.dismiss();
+        ui.gap(form, 16);
+        LinearLayout actions = ui.row();
+        final Dialog[] holder = new Dialog[1];
+        ui.weighted(actions, ui.button("清除", false, () -> {
+            dockerSearch = "";
+            if (holder[0] != null) holder[0].dismiss();
             render(0);
         }));
-        window.show();
+        ui.space(actions, 8);
+        ui.weighted(actions, ui.button("确定", true, () -> {
+            dockerSearch = value(query).trim();
+            if (holder[0] != null) holder[0].dismiss();
+            render(0);
+        }));
+        ui.add(form, actions);
+        holder[0] = showModalCard("筛选容器与镜像", form, true);
     }
 
     private void imageDialog(String image) {
-        String[] options = {"复制镜像名称", "删除镜像"};
-        dialog().setTitle(image).setItems(options, (ignored, index) -> {
-            if (index == 0) {
-                copyText("镜像名称", image);
-            } else {
-                confirm("删除镜像", "确认删除镜像 “" + image + "”？正在被容器使用的镜像无法删除。", "删除",
-                        () -> mutate("正在删除镜像…", () -> nas.deleteImage(image), null, "已删除镜像"));
-            }
-        }).setNegativeButton("取消", null).show();
+        List<SheetItem> items = new ArrayList<>();
+        items.add(new SheetItem("copy", "复制镜像名称", false, false, () -> copyText("镜像名称", image)));
+        items.add(new SheetItem("trash", "删除镜像", true, false, () -> confirm("删除镜像",
+                "确认删除镜像 “" + image + "”？正在被容器使用的镜像无法删除。", "删除", true,
+                () -> mutate("正在删除镜像…", () -> nas.deleteImage(image), null, "已删除镜像"))));
+        showActionSheet(image, "本地镜像", items);
     }
 
     private void openDockerSection(int section) {
@@ -1818,7 +1980,7 @@ public final class MainActivity extends Activity {
     private void pullImageDialog() {
         LinearLayout form = form();
         EditText repository = input(form, "镜像仓库", "例如 library/nginx", ADDRESS, "");
-        ui.gap(form, 9);
+        ui.gap(form, 10);
         EditText tag = input(form, "标签", "例如 latest", ADDRESS, "latest");
         formDialog("拉取镜像", form, "拉取", dialog -> {
             String repo = value(repository).trim(), version = value(tag).trim();
@@ -1837,57 +1999,65 @@ public final class MainActivity extends Activity {
         }
         LinearLayout list = ui.card();
         for (int index = 0; index < projects.size(); index++) {
-            if (index > 0) ui.line(list);
+            if (index > 0) ui.insetLine(list, 64);
             Nas.Project project = projects.get(index);
             String summary = project.services.isEmpty() ? project.status
                     : project.status + " · " + project.services.size() + " 个服务";
-            settingRow(list, "box", project.name, summary, () -> projectDialog(project));
+            squircleRow(list, "layers", project.running ? 0xFF34C759 : 0xFF8E8E93,
+                    project.running ? 0xFF1F9D42 : 0xFF636366, project.name, summary, "",
+                    () -> projectDialog(project));
         }
         ui.add(body, list);
     }
 
     private void projectDialog(Nas.Project project) {
-        LinearLayout form = form();
+        LinearLayout form = ui.vertical();
         addDetailItem(form, "状态", project.status);
         if (!project.path.isEmpty()) addDetailItem(form, "路径", project.path);
         if (!project.services.isEmpty()) addDetailItem(form, "包含服务", String.join("\n", project.services));
-        AlertDialog.Builder builder = dialog().setTitle(project.name).setView(form).setNegativeButton("关闭", null);
         if (project.controllable) {
-            String label = project.running ? "停止" : "启动";
-            builder.setPositiveButton(label, (ignored, index) -> confirm(label + " Compose 项目",
-                    "确认" + label + " “" + project.name + "”及其关联服务？",
-                    label, () -> mutate("正在" + label + "项目…", () -> nas.controlProject(project, !project.running),
-                            null, "DSM 已接受" + label + "请求")));
+            ui.gap(form, 8);
+            String label = project.running ? "停止项目" : "启动项目";
+            final Dialog[] holder = new Dialog[1];
+            ui.add(form, ui.button(label, !project.running, () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                String action = project.running ? "停止" : "启动";
+                confirm(action + " Compose 项目",
+                        "确认" + action + " “" + project.name + "”及其关联服务？",
+                        action, project.running,
+                        () -> mutate("正在" + action + "项目…", () -> nas.controlProject(project, !project.running),
+                                null, "DSM 已接受" + action + "请求"));
+            }));
+            holder[0] = showModalCard(project.name, form, true);
+        } else {
+            showModalCard(project.name, form, true);
         }
-        builder.show();
     }
 
     private void containerDialog(Nas.Container item) {
-        ArrayList<String> labels = new ArrayList<>();
-        ArrayList<Runnable> actions = new ArrayList<>();
-        addAction(labels, actions, "容器详情", () -> {
+        List<SheetItem> items = new ArrayList<>();
+        items.add(new SheetItem("info", "容器详情", false, false, () -> {
             Nas client = nas;
             operation("正在读取容器详情…", () -> client.containerDetail(item),
                     detail -> showContainerDetailDialog(item, detail));
-        });
-        addAction(labels, actions, "查看日志", () -> openLogs(item, 160));
+        }));
+        items.add(new SheetItem("terminal", "查看日志", false, false, () -> openLogs(item, 160)));
         if (item.controllable) {
             if (item.running) {
-                addAction(labels, actions, "停止", () -> containerControl(item, "stop", "停止"));
-                addAction(labels, actions, "重启", () -> containerControl(item, "restart", "重启"));
+                items.add(new SheetItem("refresh", "重启容器", false, false, () -> containerControl(item, "restart", "重启")));
+                items.add(new SheetItem("stop", "停止容器", true, false, () -> containerControl(item, "stop", "停止")));
             } else {
-                addAction(labels, actions, "启动", () -> containerControl(item, "start", "启动"));
-                addAction(labels, actions, "删除容器", () -> confirm("删除容器",
+                items.add(new SheetItem("play", "启动容器", false, false, () -> containerControl(item, "start", "启动")));
+                items.add(new SheetItem("trash", "删除容器", true, false, () -> confirm("删除容器",
                         "确认永久删除已停止的容器 “" + item.name + "”？未持久化挂载的数据将会丢失。",
-                        "删除", () -> mutate("正在删除容器…", () -> nas.deleteContainer(item), null, "已删除容器")));
+                        "删除", true, () -> mutate("正在删除容器…", () -> nas.deleteContainer(item), null, "已删除容器"))));
             }
         }
-        dialog().setTitle(item.name + " · " + item.status).setItems(labels.toArray(new String[0]),
-                (ignored, index) -> actions.get(index).run()).setNegativeButton("取消", null).show();
+        showActionSheet(item.name + " · " + item.status, item.image, items);
     }
 
     private void showContainerDetailDialog(Nas.Container item, Nas.ContainerDetail detail) {
-        LinearLayout form = form();
+        LinearLayout form = ui.vertical();
         addDetailItem(form, "状态", detail.status);
         addDetailItem(form, "镜像", detail.image);
         if (!detail.uptime.isEmpty()) addDetailItem(form, "运行时间", detail.uptime);
@@ -1900,14 +2070,28 @@ public final class MainActivity extends Activity {
         if (!detail.env.isEmpty()) addDetailItem(form, "环境变量", String.join("\n", detail.env));
         ScrollView scroller = new ScrollView(this);
         scroller.addView(form, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
-        AlertDialog.Builder builder = dialog().setTitle(detail.name + " · 详情").setView(scroller)
-                .setNegativeButton("关闭", null)
-                .setNeutralButton("查看日志", (ignored, index) -> openLogs(item, 160));
+        int maxHeight = Math.max(160, getResources().getConfiguration().screenHeightDp / 2);
+
+        LinearLayout container = ui.vertical();
+        container.addView(scroller, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(maxHeight)));
+        ui.gap(container, 14);
+        LinearLayout actions = ui.row();
+        final Dialog[] holder = new Dialog[1];
+        ui.weighted(actions, ui.button("查看日志", false, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            openLogs(item, 160);
+        }));
         if (item.controllable) {
-            if (item.running) builder.setPositiveButton("停止", (ignored, index) -> containerControl(item, "stop", "停止"));
-            else builder.setPositiveButton("启动", (ignored, index) -> containerControl(item, "start", "启动"));
+            ui.space(actions, 8);
+            String actLabel = item.running ? "停止" : "启动";
+            String actKey = item.running ? "stop" : "start";
+            ui.weighted(actions, ui.button(actLabel, !item.running, () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                containerControl(item, actKey, actLabel);
+            }));
         }
-        builder.show();
+        ui.add(container, actions);
+        holder[0] = showModalCard(detail.name + " · 详情", container, true);
     }
 
     private void addDetailItem(LinearLayout parent, String label, String value) {
@@ -1927,22 +2111,24 @@ public final class MainActivity extends Activity {
     }
 
     private void showLogDialog(Nas.Container item, String initialLogs, int initialLimit) {
-        LinearLayout form = form();
+        LinearLayout form = ui.vertical();
         EditText filterInput = ui.field("搜索日志关键词", PLAIN);
         ui.add(form, filterInput);
         ui.gap(form, 6);
         TextView countLabel = ui.text("", 12, ui.quiet, false);
         ui.add(form, countLabel);
-        ui.gap(form, 6);
+        ui.gap(form, 8);
 
         ScrollView scroller = new ScrollView(this);
+        scroller.setBackground(ui.round(ui.fieldBg, 14));
+        ui.padding(scroller, 10, 8, 10, 8);
         TextView logView = ui.text("", 12, ui.ink, false);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
         scroller.addView(logView, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
-        int maxHeight = Math.max(120, getResources().getConfiguration().screenHeightDp * 2 / 5);
+        int maxHeight = Math.max(140, getResources().getConfiguration().screenHeightDp * 2 / 5);
         form.addView(scroller, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(maxHeight)));
-        ui.gap(form, 10);
+        ui.gap(form, 12);
 
         final String[] rawLogs = {initialLogs == null ? "" : initialLogs};
         final int[] currentLimit = {initialLimit};
@@ -2000,18 +2186,17 @@ public final class MainActivity extends Activity {
         ui.space(actions, 6);
         ui.weighted(actions, ui.button("复制", false, () -> copyText("容器日志", value(filterInput).trim().isEmpty() ? rawLogs[0] : logView.getText().toString())));
         ui.add(form, actions);
-
-        dialog().setTitle(item.name + " · 日志").setView(form)
-                .setNegativeButton("关闭", null)
-                .setPositiveButton("导出分享", (ignored, index) -> {
-                    String content = value(filterInput).trim().isEmpty() ? rawLogs[0] : logView.getText().toString();
-                    if (content.isEmpty()) { toast("没有可导出的日志"); return; }
-                    Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
-                            .putExtra(Intent.EXTRA_SUBJECT, item.name + " 日志")
-                            .putExtra(Intent.EXTRA_TEXT, content);
-                    try { startActivity(Intent.createChooser(share, "分享容器日志")); }
-                    catch (ActivityNotFoundException ex) { toast("找不到可分享文本的应用"); }
-                }).show();
+        ui.gap(form, 8);
+        ui.add(form, ui.button("导出分享", true, () -> {
+            String content = value(filterInput).trim().isEmpty() ? rawLogs[0] : logView.getText().toString();
+            if (content.isEmpty()) { toast("没有可导出的日志"); return; }
+            Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_SUBJECT, item.name + " 日志")
+                    .putExtra(Intent.EXTRA_TEXT, content);
+            try { startActivity(Intent.createChooser(share, "分享容器日志")); }
+            catch (ActivityNotFoundException ex) { toast("找不到可分享文本的应用"); }
+        }));
+        showModalCard(item.name + " · 日志", form, true);
     }
 
     private void copyText(String label, String content) {
@@ -2027,55 +2212,77 @@ public final class MainActivity extends Activity {
         Runnable perform = () -> mutate("正在" + label + "…", () -> nas.control(item, action), null,
                 "DSM 已接受" + label + "请求");
         if (action.equals("start")) perform.run();
-        else confirm(label + "容器", "确认" + label + " “" + item.name + "”？服务连接可能中断。", label, perform);
+        else confirm(label + "容器", "确认" + label + " “" + item.name + "”？服务连接可能中断。", label,
+                action.equals("stop"), perform);
     }
 
     private void renderSettings() {
-        title("设置", "连接信息和应用外观");
+        pageHeader("设置", "连接信息和应用外观");
         section("连接", "", null);
         LinearLayout connection = ui.card();
-        settingRow(connection, "nas", demo ? "演示服务器" : server.getHost(),
-                demo ? "演示修改仅在本次会话中保留" : server.toString(), null);
-        ui.line(connection);
-        settingRow(connection, "lock", demo ? "演示会话" : account,
-                demo ? "可以直接体验文件与容器管理" : "DSM 账号 · " + server.getScheme().toUpperCase(Locale.ROOT), null);
+        squircleRow(connection, "nas", 0xFF3A9BFF, 0xFF0066EE,
+                demo ? "演示服务器" : server.getHost(),
+                demo ? "演示修改仅在本次会话中保留" : server.toString(), "", null);
+        ui.insetLine(connection, 64);
+        squircleRow(connection, "lock", 0xFF34C759, 0xFF1F9D42,
+                demo ? "演示会话" : account,
+                demo ? "可以直接体验文件与容器管理" : "DSM 账号 · " + server.getScheme().toUpperCase(Locale.ROOT), "", null);
         if (!demo) {
-            ui.line(connection);
-            settingRow(connection, "chevron", "在浏览器打开 DSM", "管理其他群晖套件和系统设置", this::openDsm);
+            ui.insetLine(connection, 64);
+            squircleRow(connection, "external", 0xFF7B61FF, 0xFF5856D6,
+                    "在浏览器打开 DSM", "管理其他群晖套件和系统设置", "", this::openDsm);
         }
         ui.add(body, connection);
-        ui.gap(body, 17);
+        ui.gap(body, 16);
+
         section("应用", "", null);
         LinearLayout application = ui.card();
         String theme = prefs.getString("theme", "system");
-        settingRow(application, "settings", "外观",
-                "dark".equals(theme) ? "深色" : "light".equals(theme) ? "浅色" : "跟随系统", this::themeDialog);
-        ui.line(application);
-        settingRow(application, "lock", "连接帮助", "证书、两步验证和容器权限", this::connectionHelp);
+        String themeLabel = "dark".equals(theme) ? "深色" : "light".equals(theme) ? "浅色" : "跟随系统";
+        squircleRow(application, "settings", 0xFF6366F1, 0xFF4F46E5,
+                "外观", "切换浅色或深色液态玻璃主题", themeLabel, this::themeDialog);
+        ui.insetLine(application, 64);
+        squircleRow(application, "info", 0xFF32ADE6, 0xFF007AFF,
+                "连接帮助", "证书、两步验证和容器权限", "", this::connectionHelp);
         ui.add(body, application);
-        ui.gap(body, 17);
-        ui.add(body, ui.button(demo ? "退出演示" : "断开连接", false, () -> logout("")));
-        ui.gap(body, 11);
-        TextView version = ui.text("港湾 NAS · 1.0.2-beta.1", 12, ui.faint, false);
+        ui.gap(body, 18);
+
+        LinearLayout logoutCard = ui.card();
+        TextView logoutText = ui.text(demo ? "退出演示" : "断开连接", 15, ui.danger, true);
+        logoutText.setGravity(Gravity.CENTER);
+        logoutText.setMinimumHeight(ui.dp(50));
+        ui.tappable(logoutText, Color.TRANSPARENT, 0, 22, () -> logout(""));
+        ui.add(logoutCard, logoutText);
+        ui.add(body, logoutCard);
+
+        ui.gap(body, 12);
+        TextView version = ui.text("港湾 NAS · 1.0.2-beta.2", 12, ui.faint, false);
         version.setGravity(Gravity.CENTER);
         ui.add(body, version);
     }
 
-    private void settingRow(LinearLayout parent, String symbol, String label, String details, Runnable action) {
+    private void squircleRow(LinearLayout parent, String symbol, int bgStart, int bgEnd,
+                             String label, String details, String trailing, Runnable action) {
         LinearLayout row = ui.row();
-        row.setMinimumHeight(ui.dp(67));
-        ui.padding(row, 11, 7, 11, 7);
-        row.addView(ui.tile(symbol, ui.primary, ui.tint), new LinearLayout.LayoutParams(ui.dp(39), ui.dp(39)));
-        ui.space(row, 10);
+        row.setMinimumHeight(ui.dp(64));
+        ui.padding(row, 14, 9, 14, 9);
+        row.addView(ui.squircle(symbol, bgStart, bgEnd), new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
+        ui.space(row, 12);
         LinearLayout info = ui.vertical();
-        ui.add(info, ui.text(label, 15, ui.ink, true));
-        ui.gap(info, 4);
-        ui.add(info, ui.text(details, 12, ui.quiet, false));
+        ui.add(info, ui.one(label, 15, ui.ink, true));
+        if (!details.isEmpty()) {
+            ui.gap(info, 3);
+            ui.add(info, ui.one(details, 12, ui.quiet, false));
+        }
         ui.weighted(row, info);
+        if (trailing != null && !trailing.isEmpty()) {
+            ui.space(row, 6);
+            row.addView(ui.one(trailing, 13, ui.quiet, false), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        }
         if (action != null) {
             ui.space(row, 5);
-            row.addView(ui.icon("chevron", ui.faint, .70f), new LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)));
-            ui.tappable(row, Color.TRANSPARENT, 0, 12, action);
+            row.addView(ui.icon("chevron", ui.faint, .65f), new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)));
+            ui.tappable(row, Color.TRANSPARENT, 0, 14, action);
         }
         ui.add(parent, row);
     }
@@ -2085,11 +2292,15 @@ public final class MainActivity extends Activity {
         String[] values = {"system", "light", "dark"};
         String[] labels = {"跟随系统", "浅色", "深色"};
         int checked = value.equals("dark") ? 2 : value.equals("light") ? 1 : 0;
-        dialog().setTitle("外观").setSingleChoiceItems(labels, checked, (window, index) -> {
-            prefs.edit().putString("theme", values[index]).apply();
-            window.dismiss();
-            render(0);
-        }).setNegativeButton("取消", null).show();
+        List<SheetItem> items = new ArrayList<>();
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            items.add(new SheetItem("settings", labels[i], false, i == checked, () -> {
+                prefs.edit().putString("theme", values[index]).apply();
+                render(0);
+            }));
+        }
+        showActionSheet("外观主题", "选择应用显示的主题风格", items);
     }
 
     private void openDsm() {
@@ -2110,14 +2321,27 @@ public final class MainActivity extends Activity {
     private <T> void operation(String label, Task<T> task, Result<T> complete) {
         if (busy || nas == null) return;
         busy = true;
-        LinearLayout form = form();
+        LinearLayout card = ui.solidCard();
+        ui.padding(card, 20, 18, 20, 18);
         LinearLayout row = ui.row();
-        row.addView(ui.spinner(), new LinearLayout.LayoutParams(ui.dp(25), ui.dp(25)));
-        ui.space(row, 10);
+        row.addView(ui.spinner(), new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)));
+        ui.space(row, 12);
         progressText = ui.text(label, 15, ui.ink, true);
         ui.weighted(row, progressText);
-        ui.add(form, row);
-        progressDialog = dialog().setView(form).setCancelable(false).show();
+        ui.add(card, row);
+
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setContentView(card);
+        dlg.setCancelable(false);
+        Window window = dlg.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(dialogWidthPx(), WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        progressDialog = dlg;
+        dlg.show();
+
         worker.execute(() -> {
             try {
                 T result = task.run();
@@ -2131,7 +2355,11 @@ public final class MainActivity extends Activity {
                     if (destroyed) return;
                     closeProgress();
                     if (expired(ex)) logout(errorMessage(ex));
-                    else dialog().setTitle("操作未完成").setMessage(errorMessage(ex)).setPositiveButton("确定", null).show();
+                    else {
+                        LinearLayout errBox = ui.vertical();
+                        ui.add(errBox, ui.text(errorMessage(ex), 14, ui.quiet, false));
+                        showModalCard("操作未完成", errBox, true);
+                    }
                 });
             }
         });
@@ -2166,46 +2394,173 @@ public final class MainActivity extends Activity {
     }
 
     private void showTextDialog(String title, String contents, Runnable download) {
-        LinearLayout padding = form();
+        LinearLayout container = ui.vertical();
         ScrollView scroller = new ScrollView(this);
-        TextView text = ui.text(contents, 14, ui.ink, false);
+        scroller.setBackground(ui.round(ui.fieldBg, 14));
+        ui.padding(scroller, 12, 10, 12, 10);
+        TextView text = ui.text(contents, 13, ui.ink, false);
         if (download != null || title.endsWith("日志")) text.setTypeface(Typeface.MONOSPACE);
         text.setTextIsSelectable(true);
         scroller.addView(text, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
-        int maxHeight = Math.max(120, getResources().getConfiguration().screenHeightDp / 2);
-        padding.addView(scroller, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(maxHeight)));
-        AlertDialog.Builder window = dialog().setTitle(title).setView(padding).setNegativeButton("关闭", null);
-        if (download != null) window.setPositiveButton("下载", (ignored, index) -> download.run());
-        window.show();
+        int maxHeight = Math.max(140, getResources().getConfiguration().screenHeightDp / 2);
+        container.addView(scroller, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(maxHeight)));
+        if (download != null) {
+            ui.gap(container, 14);
+            final Dialog[] holder = new Dialog[1];
+            ui.add(container, ui.button("下载到手机", true, () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                download.run();
+            }));
+            holder[0] = showModalCard(title, container, true);
+        } else {
+            showModalCard(title, container, true);
+        }
     }
 
-    private AlertDialog.Builder dialog() {
-        int theme = ui.dark ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert;
-        return new AlertDialog.Builder(new ContextThemeWrapper(this, theme));
+    private void showActionSheet(String title, String subtitle, List<SheetItem> items) {
+        Dialog sheet = new Dialog(this);
+        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout outer = ui.vertical();
+        ui.padding(outer, 12, 0, 12, 14);
+
+        LinearLayout card = ui.solidCard();
+        LinearLayout handleWrap = ui.vertical();
+        handleWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        ui.padding(handleWrap, 0, 10, 0, 4);
+        View handle = new View(this);
+        handle.setBackground(ui.round(ui.faint, 3));
+        handleWrap.addView(handle, new LinearLayout.LayoutParams(ui.dp(36), ui.dp(4)));
+        ui.add(card, handleWrap);
+
+        LinearLayout header = ui.vertical();
+        ui.padding(header, 18, 6, 18, 12);
+        ui.add(header, ui.one(title, 16, ui.ink, true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            ui.gap(header, 2);
+            ui.add(header, ui.one(subtitle, 12, ui.quiet, false));
+        }
+        ui.add(card, header);
+        ui.line(card);
+
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) ui.insetLine(card, 50);
+            SheetItem item = items.get(i);
+            LinearLayout row = ui.row();
+            row.setMinimumHeight(ui.dp(52));
+            ui.padding(row, 18, 10, 18, 10);
+            int color = item.danger ? ui.danger : item.selected ? ui.primary : ui.ink;
+            row.addView(ui.icon(item.icon, item.danger ? ui.danger : ui.primary, .82f),
+                    new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
+            ui.space(row, 12);
+            ui.weighted(row, ui.one(item.label, 15, color, item.selected));
+            if (item.selected) {
+                View dot = new View(this);
+                dot.setBackground(ui.round(ui.primary, 4));
+                row.addView(dot, new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)));
+            }
+            ui.tappable(row, Color.TRANSPARENT, 0, 12, () -> {
+                sheet.dismiss();
+                item.action.run();
+            });
+            ui.add(card, row);
+        }
+        ui.add(outer, card);
+        ui.gap(outer, 8);
+
+        LinearLayout cancelCard = ui.solidCard();
+        TextView cancel = ui.text("取消", 15, ui.primary, true);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setMinimumHeight(ui.dp(50));
+        ui.tappable(cancel, Color.TRANSPARENT, 0, 22, sheet::dismiss);
+        ui.add(cancelCard, cancel);
+        ui.add(outer, cancelCard);
+
+        sheet.setContentView(outer);
+        Window window = sheet.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setGravity(Gravity.BOTTOM);
+            window.setLayout(dialogWidthPx(), WindowManager.LayoutParams.WRAP_CONTENT);
+            window.setDimAmount(ui.dark ? 0.62f : 0.35f);
+        }
+        sheet.show();
+    }
+
+    private Dialog showModalCard(String title, View content, boolean closeButton) {
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = ui.solidCard();
+        ui.padding(card, 18, 16, 18, 18);
+        LinearLayout header = ui.row();
+        ui.weighted(header, ui.one(title, 17, ui.ink, true));
+        if (closeButton) {
+            ui.space(header, 8);
+            View close = circleButton("close", "关闭", dlg::dismiss);
+            header.addView(close);
+        }
+        ui.add(card, header);
+        ui.gap(card, 12);
+        ui.add(card, content);
+
+        dlg.setContentView(card);
+        Window window = dlg.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(dialogWidthPx(), WindowManager.LayoutParams.WRAP_CONTENT);
+            window.setDimAmount(ui.dark ? 0.62f : 0.35f);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dlg.show();
+        return dlg;
+    }
+
+    private int dialogWidthPx() {
+        int screenDp = getResources().getConfiguration().screenWidthDp;
+        return ui.dp(Math.min(Math.max(280, screenDp - 24), 460));
     }
 
     private LinearLayout form() {
-        LinearLayout form = ui.vertical();
-        ui.padding(form, 22, 13, 22, 13);
-        return form;
+        return ui.vertical();
     }
 
-    private void formDialog(String title, View contents, String action, FormAction submit) {
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(contents, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
-        AlertDialog window = dialog().setTitle(title).setView(scroll)
-                .setNegativeButton("取消", null).setPositiveButton(action, null).create();
-        window.setOnShowListener(ignored -> {
-            window.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
-                    | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            window.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> submit.submit(window));
+    private void formDialog(String title, LinearLayout contents, String action, FormAction submit) {
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(contents, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
+        LinearLayout wrapper = ui.vertical();
+        ui.add(wrapper, scroller);
+        ui.gap(wrapper, 16);
+        final Dialog[] holder = new Dialog[1];
+        LinearLayout row = ui.row();
+        ui.weighted(row, ui.button("取消", false, () -> { if (holder[0] != null) holder[0].dismiss(); }));
+        ui.space(row, 8);
+        ui.weighted(row, ui.button(action, true, () -> { if (holder[0] != null) submit.submit(holder[0]); }));
+        ui.add(wrapper, row);
+        holder[0] = showModalCard(title, wrapper, false);
+    }
+
+    private void confirm(String title, String message, String action, boolean danger, Runnable proceed) {
+        LinearLayout content = ui.vertical();
+        ui.add(content, ui.text(message, 14, ui.quiet, false));
+        ui.gap(content, 16);
+        final Dialog[] holder = new Dialog[1];
+        LinearLayout row = ui.row();
+        ui.weighted(row, ui.button("取消", false, () -> { if (holder[0] != null) holder[0].dismiss(); }));
+        ui.space(row, 8);
+        TextView confirmBtn = ui.text(action, 15, Ui.WHITE, true);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setMinimumHeight(ui.dp(48));
+        ui.padding(confirmBtn, 16, 10, 16, 10);
+        int bgColor = danger ? ui.danger : ui.primary;
+        ui.tappable(confirmBtn, bgColor, 0, 16, () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            proceed.run();
         });
-        window.show();
-    }
-
-    private void confirm(String title, String message, String action, Runnable proceed) {
-        dialog().setTitle(title).setMessage(message).setNegativeButton("取消", null)
-                .setPositiveButton(action, (ignored, index) -> proceed.run()).show();
+        ui.weighted(row, confirmBtn);
+        ui.add(content, row);
+        holder[0] = showModalCard(title, content, false);
     }
 
     private void hideKeyboard() {
