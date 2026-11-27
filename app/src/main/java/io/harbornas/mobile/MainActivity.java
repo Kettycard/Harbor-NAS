@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -21,7 +22,9 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
@@ -54,8 +57,10 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -88,7 +93,7 @@ public final class MainActivity extends Activity {
     private volatile boolean destroyed;
     private int tab = HOME;
     private int ticket, dockerSection = CONTAINERS;
-    private String folder = "", sort = "name", search = "", error = "", dockerFilter = "全部";
+    private String folder = "", sort = "name", search = "", error = "", dockerFilter = "全部", dockerSearch = "";
     private boolean descending;
     private List<Nas.Entry> files = new ArrayList<>();
     private final Set<String> stars = new HashSet<>();
@@ -96,8 +101,8 @@ public final class MainActivity extends Activity {
     private UploadPlan uploadPlan;
     private DownloadPlan downloadPlan;
     private HomeData home;
-    private TextView cpuUsageText, receiveRateText, sendRateText, usageStatusText;
-    private ProgressBar cpuUsageBar;
+    private TextView cpuUsageText, memoryUsageText, memoryDetailText, receiveRateText, sendRateText, usageStatusText;
+    private ProgressBar cpuUsageBar, memoryUsageBar;
     private List<Nas.Container> containers = new ArrayList<>();
     private List<String> images = new ArrayList<>();
     private List<Nas.Project> projects = new ArrayList<>();
@@ -111,6 +116,7 @@ public final class MainActivity extends Activity {
     private static final class HomeData {
         Nas.Device device;
         Nas.Page shares;
+        Nas.StorageSummary storage;
         List<Nas.Container> containers;
         List<Nas.NetworkInterface> network;
         UsageReading usage;
@@ -536,6 +542,7 @@ public final class MainActivity extends Activity {
         sort = "name";
         descending = false;
         dockerFilter = "全部";
+        dockerSearch = "";
         dockerSection = CONTAINERS;
         copyPlan = null;
         home = null;
@@ -612,6 +619,8 @@ public final class MainActivity extends Activity {
             try { result.shares = client.files("", 0, "name", false); }
             catch (Exception ex) { if (expired(ex)) throw ex; result.fileError = errorMessage(ex); }
             try { result.device = client.device(); }
+            catch (Exception ex) { if (expired(ex)) throw ex; }
+            try { result.storage = client.storage(); }
             catch (Exception ex) { if (expired(ex)) throw ex; }
             if (client.dockerAvailable()) {
                 try { result.containers = client.containers(); }
@@ -791,6 +800,8 @@ public final class MainActivity extends Activity {
         String version = device == null ? "" : device.version;
         if (!version.isEmpty() && !version.startsWith("DSM ")) version = "DSM " + version;
         String description = join(model, version);
+        if (device != null && !device.uptime.isEmpty()) description = join(description, "运行 " + device.uptime);
+        if (device != null && device.temperatureC >= 0) description = join(description, device.temperatureC + "°C");
         if (!description.isEmpty()) ui.add(info, ui.text(description, 12, 0xFFE2E9FF, false));
         ui.weighted(hero, info);
         hero.addView(new Graphics.NasArt(this), new LinearLayout.LayoutParams(ui.dp(compactWidth() ? 110 : 145), ui.dp(117)));
@@ -800,17 +811,20 @@ public final class MainActivity extends Activity {
         ui.gap(body, 12);
 
         LinearLayout stats = ui.row();
-        Nas.Entry space = null;
-        if (home != null && home.shares != null) {
-            for (Nas.Entry entry : home.shares.entries) {
-                if (entry.total > 0 && entry.free >= 0 && entry.free <= entry.total) { space = entry; break; }
+        List<Nas.StorageVolume> volumes = resolvedVolumes();
+        Nas.StorageVolume primaryVolume = null;
+        for (Nas.StorageVolume volume : volumes) {
+            if (volume.totalBytes > 0 && volume.freeBytes >= 0 && volume.freeBytes <= volume.totalBytes) {
+                primaryVolume = volume;
+                break;
             }
         }
-        long used = space == null ? 0 : space.total - space.free;
-        int percentage = space == null ? -1 : (int) Math.round(100.0 * used / space.total);
+        long used = primaryVolume == null ? 0 : primaryVolume.totalBytes - primaryVolume.freeBytes;
+        int percentage = primaryVolume == null ? -1 : (int) Math.round(100.0 * used / primaryVolume.totalBytes);
+        String storageSummary = primaryVolume == null ? "容量待获取"
+                : (volumes.size() > 1 ? volumes.size() + " 个存储卷 · " : "") + primaryVolume.name + " " + size(used) + " / " + size(primaryVolume.totalBytes);
         LinearLayout storage = stat("存储卷", percentage < 0 ? "—" : percentage + "%",
-                space == null ? "容量待获取" : space.name + " · " + size(used) + " / " + size(space.total),
-                "nas", ui.primary, ui.tint, () -> openFolder(""));
+                storageSummary, "nas", ui.primary, ui.tint, () -> openFolder(""));
         if (percentage >= 0) meter(storage, percentage, ui.tint, ui.solid);
 
         List<Nas.Container> items = home == null ? null : home.containers;
@@ -827,6 +841,8 @@ public final class MainActivity extends Activity {
         ui.add(body, stats);
         ui.gap(body, 12);
 
+        renderStorageAndDisks(volumes);
+
         section("共享文件夹", "打开文件", () -> openFolder(""));
         if (home == null) availability("暂无共享文件夹", "folder");
         else if (!home.fileError.isEmpty()) callout(body, home.fileError, true);
@@ -840,11 +856,86 @@ public final class MainActivity extends Activity {
             }
             ui.add(body, card);
         }
+        if (nas.powerControlAvailable()) {
+            ui.gap(body, 12);
+            section("系统运维", "", null);
+            LinearLayout ops = ui.card();
+            settingRow(ops, "settings", "电源控制", "远程重启或关闭 NAS（需二次确认）", this::powerControlDialog);
+            ui.add(body, ops);
+        }
         if (home != null && !home.containerError.isEmpty()) {
             ui.gap(body, 10);
             callout(body, "容器状态暂不可用。 " + home.containerError, true);
         }
         if (home != null && loading) loadingRow(body);
+    }
+
+    private List<Nas.StorageVolume> resolvedVolumes() {
+        if (home != null && home.storage != null && !home.storage.volumes.isEmpty()) {
+            return home.storage.volumes;
+        }
+        List<Nas.StorageVolume> volumes = new ArrayList<>();
+        if (home == null || home.shares == null) return volumes;
+        Map<String, Nas.StorageVolume> unique = new LinkedHashMap<>();
+        for (Nas.Entry entry : home.shares.entries) {
+            if (entry.total <= 0 || entry.free < 0 || entry.free > entry.total) continue;
+            String key = entry.total + ":" + entry.free;
+            if (!unique.containsKey(key)) {
+                unique.put(key, new Nas.StorageVolume(entry.name + " 所在卷", "正常", "", entry.total, entry.free, true));
+            }
+        }
+        volumes.addAll(unique.values());
+        return volumes;
+    }
+
+    private void renderStorageAndDisks(List<Nas.StorageVolume> volumes) {
+        List<Nas.DiskInfo> disks = home != null && home.storage != null ? home.storage.disks : java.util.Collections.emptyList();
+        if (volumes.isEmpty() && disks.isEmpty()) return;
+        section("存储与硬盘", "", null);
+        LinearLayout card = ui.card();
+        ui.padding(card, 14, 13, 14, 13);
+        for (int index = 0; index < volumes.size(); index++) {
+            if (index > 0) {
+                ui.gap(card, 10);
+                ui.line(card);
+                ui.gap(card, 10);
+            }
+            Nas.StorageVolume volume = volumes.get(index);
+            LinearLayout header = ui.row();
+            String label = join(volume.name, volume.fileSystem);
+            ui.weighted(header, ui.text(label, 14, ui.ink, true));
+            header.addView(ui.badge(volume.status, volume.healthy ? ui.green : ui.danger,
+                    volume.healthy ? ui.greenBg : ui.dangerBg), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+            ui.add(card, header);
+            if (volume.totalBytes > 0 && volume.freeBytes >= 0 && volume.freeBytes <= volume.totalBytes) {
+                long used = volume.totalBytes - volume.freeBytes;
+                int percent = (int) Math.round(100.0 * used / volume.totalBytes);
+                ui.gap(card, 5);
+                ui.add(card, ui.text("已用 " + size(used) + " / " + size(volume.totalBytes)
+                        + "（可用 " + size(volume.freeBytes) + " · " + percent + "%）", 12, ui.quiet, false));
+                meter(card, percent, ui.tint, volume.healthy ? ui.solid : ui.danger);
+            }
+        }
+        if (!disks.isEmpty()) {
+            if (!volumes.isEmpty()) {
+                ui.gap(card, 12);
+                ui.line(card);
+                ui.gap(card, 12);
+            }
+            ui.add(card, ui.text("硬盘状态", 14, ui.ink, true));
+            for (Nas.DiskInfo disk : disks) {
+                ui.gap(card, 6);
+                LinearLayout row = ui.row();
+                String left = join(disk.name, disk.model);
+                ui.weighted(row, ui.text(left, 13, ui.ink, false));
+                String badgeText = disk.temperatureC >= 0 ? disk.temperatureC + "°C · " + disk.status : disk.status;
+                row.addView(ui.badge(badgeText, disk.healthy ? ui.green : ui.danger,
+                        disk.healthy ? ui.greenBg : ui.dangerBg), new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+                ui.add(card, row);
+            }
+        }
+        ui.add(body, card);
+        ui.gap(body, 12);
     }
 
     private void renderMonitoring() {
@@ -862,6 +953,22 @@ public final class MainActivity extends Activity {
         cpuUsageBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(ui.tint));
         cpuUsageBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         card.addView(cpuUsageBar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(6)));
+
+        ui.gap(card, 12);
+        LinearLayout mem = ui.row();
+        ui.weighted(mem, ui.text("内存占用", 14, ui.ink, true));
+        memoryUsageText = ui.text("—", 18, ui.primary, true);
+        mem.addView(memoryUsageText, new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP));
+        ui.add(card, mem);
+        memoryDetailText = ui.text("", 12, ui.quiet, false);
+        ui.add(card, memoryDetailText);
+        ui.gap(card, 6);
+        memoryUsageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        memoryUsageBar.setMax(100);
+        memoryUsageBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.green));
+        memoryUsageBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(ui.greenBg));
+        memoryUsageBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.addView(memoryUsageBar, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(6)));
 
         ui.gap(card, 12);
         ui.line(card);
@@ -894,8 +1001,11 @@ public final class MainActivity extends Activity {
         } else {
             ui.add(card, ui.text("网口 IP", 12, ui.quiet, false));
             for (Nas.NetworkInterface link : home.network) {
-                ui.gap(card, 3);
+                ui.gap(card, 4);
                 ui.add(card, ui.text(join(link.name, String.join(" · ", link.addresses)), 13, ui.ink, false));
+                if (!link.details.isEmpty()) {
+                    ui.add(card, ui.text(link.details, 11, ui.quiet, false));
+                }
             }
         }
         ui.add(body, card);
@@ -906,17 +1016,40 @@ public final class MainActivity extends Activity {
         UsageReading reading = home == null ? null : home.usage;
         Nas.Usage usage = reading == null ? null : reading.value;
         int cpu = usage == null ? -1 : usage.cpuPercent;
+        int mem = usage == null ? -1 : usage.memoryPercent;
+        long memUsed = usage == null ? -1 : usage.memoryUsedBytes;
+        long memTotal = usage != null && usage.memoryTotalBytes > 0 ? usage.memoryTotalBytes
+                : (home != null && home.device != null ? home.device.memoryTotalBytes : -1);
         long receive = usage == null ? -1 : usage.receiveBytesPerSecond;
         long send = usage == null ? -1 : usage.sendBytesPerSecond;
         cpuUsageText.setText(cpu < 0 ? "—" : cpu + "%");
         cpuUsageBar.setProgress(Math.max(0, cpu));
         cpuUsageBar.setVisibility(cpu < 0 ? View.INVISIBLE : View.VISIBLE);
+        memoryUsageText.setText(mem < 0 ? "—" : mem + "%");
+        memoryUsageBar.setProgress(Math.max(0, mem));
+        memoryUsageBar.setVisibility(mem < 0 ? View.INVISIBLE : View.VISIBLE);
+        String memDetail = memUsed >= 0 && memTotal > 0 ? size(memUsed) + " / " + size(memTotal)
+                : memTotal > 0 ? "总内存 " + size(memTotal) : "";
+        memoryDetailText.setText(memDetail);
+        memoryDetailText.setVisibility(memDetail.isEmpty() ? View.GONE : View.VISIBLE);
         receiveRateText.setText(receive < 0 ? "—" : size(receive) + "/s");
         sendRateText.setText(send < 0 ? "—" : size(send) + "/s");
         String status = reading == null ? "正在读取处理器占用与网络速率" : reading.error;
-        if (status.isEmpty() && cpu < 0 && receive < 0 && send < 0) status = "DSM 暂未返回监控数据";
+        if (status.isEmpty() && cpu < 0 && mem < 0 && receive < 0 && send < 0) status = "DSM 暂未返回监控数据";
         usageStatusText.setText(status);
         usageStatusText.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void powerControlDialog() {
+        String[] options = {"重启 NAS", "关闭 NAS"};
+        dialog().setTitle("电源控制").setItems(options, (ignored, index) -> {
+            boolean reboot = index == 0;
+            String label = reboot ? "重启" : "关机";
+            confirm("确认" + label + " NAS？",
+                    "将立即向 DSM 发送" + label + "指令，当前所有文件传输与容器服务都会中断。",
+                    label, () -> mutate("正在发送" + label + "指令…", () -> nas.powerControl(reboot),
+                            null, "DSM 已接受" + label + "指令"));
+        }).setNegativeButton("取消", null).show();
     }
 
     private LinearLayout stat(String label, String value, String description, String icon, int color,
@@ -1563,15 +1696,20 @@ public final class MainActivity extends Activity {
             if (!"全部".equals(option)) ui.space(filter, 6);
             ui.chip(filter, option, dockerFilter.equals(option), () -> { dockerFilter = option; render(0); });
         }
+        ui.space(filter, 6);
+        ui.chip(filter, dockerSearch.isEmpty() ? "搜索" : "搜索: " + dockerSearch, !dockerSearch.isEmpty(), this::dockerSearchDialog);
         ui.add(body, filter);
         ui.gap(body, 11);
 
         int visible = 0;
+        String query = dockerSearch.toLowerCase(Locale.ROOT);
         LinearLayout list = ui.card();
         for (Nas.Container item : containers) {
             if (!dockerFilter.equals("全部")
                     && !(dockerFilter.equals("运行中") && item.running)
                     && !(dockerFilter.equals("已停止") && item.status.equals("已停止"))) continue;
+            if (!query.isEmpty() && !item.name.toLowerCase(Locale.ROOT).contains(query)
+                    && !item.image.toLowerCase(Locale.ROOT).contains(query)) continue;
             if (visible++ > 0) ui.line(list);
             LinearLayout row = ui.row();
             row.setMinimumHeight(ui.dp(70));
@@ -1615,20 +1753,62 @@ public final class MainActivity extends Activity {
             availability("没有找到本地镜像", "box");
             return;
         }
+        LinearLayout filter = ui.row();
+        ui.chip(filter, dockerSearch.isEmpty() ? "筛选镜像" : "筛选: " + dockerSearch, !dockerSearch.isEmpty(), this::dockerSearchDialog);
+        if (!dockerSearch.isEmpty()) {
+            ui.space(filter, 6);
+            ui.chip(filter, "清除", false, () -> { dockerSearch = ""; render(0); });
+        }
+        ui.add(body, filter);
+        ui.gap(body, 11);
+
+        String query = dockerSearch.toLowerCase(Locale.ROOT);
+        int visible = 0;
         LinearLayout list = ui.card();
         for (int index = 0; index < images.size(); index++) {
-            if (index > 0) ui.line(list);
+            String image = images.get(index);
+            if (!query.isEmpty() && !image.toLowerCase(Locale.ROOT).contains(query)) continue;
+            if (visible++ > 0) ui.line(list);
             LinearLayout row = ui.row();
             row.setMinimumHeight(ui.dp(58));
             ui.padding(row, 10, 7, 10, 7);
             row.addView(ui.tile("box", ui.primary, ui.tint), new LinearLayout.LayoutParams(ui.dp(39), ui.dp(39)));
             ui.space(row, 10);
-            TextView name = ui.text(images.get(index), 14, ui.ink, true);
-            name.setTextIsSelectable(true);
-            ui.weighted(row, name);
+            ui.weighted(row, ui.text(image, 14, ui.ink, true));
+            ui.space(row, 4);
+            row.addView(ui.icon("chevron", ui.faint, .67f), new LinearLayout.LayoutParams(ui.dp(19), ui.dp(21)));
+            ui.tappable(row, Color.TRANSPARENT, 0, 12, () -> imageDialog(image));
             ui.add(list, row);
         }
-        ui.add(body, list);
+        if (visible == 0) emptyCard("box", "没有匹配的本地镜像");
+        else ui.add(body, list);
+    }
+
+    private void dockerSearchDialog() {
+        LinearLayout form = form();
+        EditText query = input(form, "搜索名称或镜像", "留空显示全部", PLAIN, dockerSearch);
+        AlertDialog window = dialog().setTitle("筛选容器与镜像").setView(form)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清除", (ignored, index) -> { dockerSearch = ""; render(0); })
+                .setPositiveButton("确定", null).create();
+        window.setOnShowListener(ignored -> window.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            dockerSearch = value(query).trim();
+            window.dismiss();
+            render(0);
+        }));
+        window.show();
+    }
+
+    private void imageDialog(String image) {
+        String[] options = {"复制镜像名称", "删除镜像"};
+        dialog().setTitle(image).setItems(options, (ignored, index) -> {
+            if (index == 0) {
+                copyText("镜像名称", image);
+            } else {
+                confirm("删除镜像", "确认删除镜像 “" + image + "”？正在被容器使用的镜像无法删除。", "删除",
+                        () -> mutate("正在删除镜像…", () -> nas.deleteImage(image), null, "已删除镜像"));
+            }
+        }).setNegativeButton("取消", null).show();
     }
 
     private void openDockerSection(int section) {
@@ -1659,32 +1839,188 @@ public final class MainActivity extends Activity {
         for (int index = 0; index < projects.size(); index++) {
             if (index > 0) ui.line(list);
             Nas.Project project = projects.get(index);
-            settingRow(list, "box", project.name, project.status, project.controllable ? () -> {
-                String label = project.running ? "停止" : "启动";
-                confirm(label + " Compose 项目", "确认" + label + " “" + project.name + "”及其关联服务？",
-                        label, () -> mutate("正在" + label + "项目…", () -> nas.controlProject(project, !project.running),
-                                null, "DSM 已接受" + label + "请求"));
-            } : null);
+            String summary = project.services.isEmpty() ? project.status
+                    : project.status + " · " + project.services.size() + " 个服务";
+            settingRow(list, "box", project.name, summary, () -> projectDialog(project));
         }
         ui.add(body, list);
+    }
+
+    private void projectDialog(Nas.Project project) {
+        LinearLayout form = form();
+        addDetailItem(form, "状态", project.status);
+        if (!project.path.isEmpty()) addDetailItem(form, "路径", project.path);
+        if (!project.services.isEmpty()) addDetailItem(form, "包含服务", String.join("\n", project.services));
+        AlertDialog.Builder builder = dialog().setTitle(project.name).setView(form).setNegativeButton("关闭", null);
+        if (project.controllable) {
+            String label = project.running ? "停止" : "启动";
+            builder.setPositiveButton(label, (ignored, index) -> confirm(label + " Compose 项目",
+                    "确认" + label + " “" + project.name + "”及其关联服务？",
+                    label, () -> mutate("正在" + label + "项目…", () -> nas.controlProject(project, !project.running),
+                            null, "DSM 已接受" + label + "请求")));
+        }
+        builder.show();
     }
 
     private void containerDialog(Nas.Container item) {
         ArrayList<String> labels = new ArrayList<>();
         ArrayList<Runnable> actions = new ArrayList<>();
-        addAction(labels, actions, "查看日志", () -> {
+        addAction(labels, actions, "容器详情", () -> {
             Nas client = nas;
-            operation("正在读取日志…", () -> client.logs(item),
-                    logs -> showTextDialog(item.name + " · 日志", logs.isEmpty() ? "没有可显示的日志" : logs, null));
+            operation("正在读取容器详情…", () -> client.containerDetail(item),
+                    detail -> showContainerDetailDialog(item, detail));
         });
+        addAction(labels, actions, "查看日志", () -> openLogs(item, 160));
         if (item.controllable) {
             if (item.running) {
                 addAction(labels, actions, "停止", () -> containerControl(item, "stop", "停止"));
                 addAction(labels, actions, "重启", () -> containerControl(item, "restart", "重启"));
-            } else addAction(labels, actions, "启动", () -> containerControl(item, "start", "启动"));
+            } else {
+                addAction(labels, actions, "启动", () -> containerControl(item, "start", "启动"));
+                addAction(labels, actions, "删除容器", () -> confirm("删除容器",
+                        "确认永久删除已停止的容器 “" + item.name + "”？未持久化挂载的数据将会丢失。",
+                        "删除", () -> mutate("正在删除容器…", () -> nas.deleteContainer(item), null, "已删除容器")));
+            }
         }
         dialog().setTitle(item.name + " · " + item.status).setItems(labels.toArray(new String[0]),
                 (ignored, index) -> actions.get(index).run()).setNegativeButton("取消", null).show();
+    }
+
+    private void showContainerDetailDialog(Nas.Container item, Nas.ContainerDetail detail) {
+        LinearLayout form = form();
+        addDetailItem(form, "状态", detail.status);
+        addDetailItem(form, "镜像", detail.image);
+        if (!detail.uptime.isEmpty()) addDetailItem(form, "运行时间", detail.uptime);
+        if (!detail.cpuUsage.isEmpty()) addDetailItem(form, "处理器", detail.cpuUsage);
+        if (!detail.memoryUsage.isEmpty()) addDetailItem(form, "内存", detail.memoryUsage);
+        if (!detail.networkMode.isEmpty()) addDetailItem(form, "网络模式", detail.networkMode);
+        if (!detail.restartPolicy.isEmpty()) addDetailItem(form, "重启策略", detail.restartPolicy);
+        if (!detail.ports.isEmpty()) addDetailItem(form, "端口映射", String.join("\n", detail.ports));
+        if (!detail.mounts.isEmpty()) addDetailItem(form, "挂载卷", String.join("\n", detail.mounts));
+        if (!detail.env.isEmpty()) addDetailItem(form, "环境变量", String.join("\n", detail.env));
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(form, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
+        AlertDialog.Builder builder = dialog().setTitle(detail.name + " · 详情").setView(scroller)
+                .setNegativeButton("关闭", null)
+                .setNeutralButton("查看日志", (ignored, index) -> openLogs(item, 160));
+        if (item.controllable) {
+            if (item.running) builder.setPositiveButton("停止", (ignored, index) -> containerControl(item, "stop", "停止"));
+            else builder.setPositiveButton("启动", (ignored, index) -> containerControl(item, "start", "启动"));
+        }
+        builder.show();
+    }
+
+    private void addDetailItem(LinearLayout parent, String label, String value) {
+        if (value == null || value.isEmpty()) return;
+        ui.add(parent, ui.text(label, 12, ui.quiet, true));
+        ui.gap(parent, 2);
+        TextView content = ui.text(value, 13, ui.ink, false);
+        content.setTextIsSelectable(true);
+        ui.add(parent, content);
+        ui.gap(parent, 10);
+    }
+
+    private void openLogs(Nas.Container item, int limit) {
+        Nas client = nas;
+        operation("正在读取日志…", () -> client.logs(item, limit),
+                logs -> showLogDialog(item, logs, limit));
+    }
+
+    private void showLogDialog(Nas.Container item, String initialLogs, int initialLimit) {
+        LinearLayout form = form();
+        EditText filterInput = ui.field("搜索日志关键词", PLAIN);
+        ui.add(form, filterInput);
+        ui.gap(form, 6);
+        TextView countLabel = ui.text("", 12, ui.quiet, false);
+        ui.add(form, countLabel);
+        ui.gap(form, 6);
+
+        ScrollView scroller = new ScrollView(this);
+        TextView logView = ui.text("", 12, ui.ink, false);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextIsSelectable(true);
+        scroller.addView(logView, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
+        int maxHeight = Math.max(120, getResources().getConfiguration().screenHeightDp * 2 / 5);
+        form.addView(scroller, new LinearLayout.LayoutParams(Ui.MATCH, ui.dp(maxHeight)));
+        ui.gap(form, 10);
+
+        final String[] rawLogs = {initialLogs == null ? "" : initialLogs};
+        final int[] currentLimit = {initialLimit};
+        Runnable applyFilter = () -> {
+            String all = rawLogs[0];
+            if (all.isEmpty()) {
+                countLabel.setText("暂无日志");
+                logView.setText("没有可显示的日志");
+                return;
+            }
+            String[] lines = all.split("\n");
+            String keyword = value(filterInput).trim().toLowerCase(Locale.ROOT);
+            if (keyword.isEmpty()) {
+                countLabel.setText("最近 " + lines.length + " 行（上限 " + currentLimit[0] + " 条）");
+                logView.setText(all);
+                return;
+            }
+            StringBuilder matched = new StringBuilder();
+            int hits = 0;
+            for (String line : lines) {
+                if (line.toLowerCase(Locale.ROOT).contains(keyword)) {
+                    matched.append(line).append('\n');
+                    hits++;
+                }
+            }
+            countLabel.setText("匹配 " + hits + " / " + lines.length + " 行");
+            logView.setText(hits == 0 ? "没有匹配该关键词的日志" : matched.toString());
+        };
+        applyFilter.run();
+        filterInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void afterTextChanged(Editable s) { applyFilter.run(); }
+        });
+
+        LinearLayout actions = ui.row();
+        TextView limitButton = (TextView) ui.button(currentLimit[0] > 160 ? "160 条" : "500 条", false, null);
+        Runnable reload = () -> {
+            if (busy || nas == null) return;
+            Nas client = nas;
+            int requested = currentLimit[0];
+            operation("正在刷新日志…", () -> client.logs(item, requested), fresh -> {
+                rawLogs[0] = fresh == null ? "" : fresh;
+                limitButton.setText(currentLimit[0] > 160 ? "160 条" : "500 条");
+                applyFilter.run();
+            });
+        };
+        limitButton.setOnClickListener(ignored -> {
+            currentLimit[0] = currentLimit[0] > 160 ? 160 : 500;
+            reload.run();
+        });
+        ui.weighted(actions, ui.button("刷新", false, reload));
+        ui.space(actions, 6);
+        ui.weighted(actions, limitButton);
+        ui.space(actions, 6);
+        ui.weighted(actions, ui.button("复制", false, () -> copyText("容器日志", value(filterInput).trim().isEmpty() ? rawLogs[0] : logView.getText().toString())));
+        ui.add(form, actions);
+
+        dialog().setTitle(item.name + " · 日志").setView(form)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("导出分享", (ignored, index) -> {
+                    String content = value(filterInput).trim().isEmpty() ? rawLogs[0] : logView.getText().toString();
+                    if (content.isEmpty()) { toast("没有可导出的日志"); return; }
+                    Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_SUBJECT, item.name + " 日志")
+                            .putExtra(Intent.EXTRA_TEXT, content);
+                    try { startActivity(Intent.createChooser(share, "分享容器日志")); }
+                    catch (ActivityNotFoundException ex) { toast("找不到可分享文本的应用"); }
+                }).show();
+    }
+
+    private void copyText(String label, String content) {
+        if (content == null || content.isEmpty()) { toast("没有可复制的内容"); return; }
+        ClipboardManager manager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (manager != null) {
+            manager.setPrimaryClip(ClipData.newPlainText(label, content));
+            toast("已复制" + label);
+        }
     }
 
     private void containerControl(Nas.Container item, String action, String label) {

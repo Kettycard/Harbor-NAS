@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -55,13 +56,34 @@ final class DemoNas implements Nas {
                 Instant.now().getEpochSecond()));
     }
 
-    @Override public Device device() { return new Device("Home NAS", "DS923+", "7.2.2"); }
+    @Override public Device device() {
+        return new Device("Home NAS", "DS923+", "7.2.2", "18天 6小时", 41, 8L * 1024 * 1024 * 1024);
+    }
 
-    @Override public Usage usage() { return new Usage(34, 2457600, 327680); }
+    @Override public Usage usage() {
+        return new Usage(34, 2457600, 327680, 46, 3951369912L, 8L * 1024 * 1024 * 1024);
+    }
 
     @Override public List<NetworkInterface> networkInterfaces() {
         return Collections.singletonList(new NetworkInterface("LAN 1",
-                Collections.singletonList("192.0.2.24")));
+                Collections.singletonList("192.0.2.24"), "已连接 · 2.5 Gbps · 网关 192.0.2.1"));
+    }
+
+    @Override public StorageSummary storage() {
+        List<StorageVolume> volumes = Arrays.asList(
+                new StorageVolume("存储卷 1", "正常", "Btrfs", 8 * TIB, 3 * TIB, true),
+                new StorageVolume("存储卷 2", "正常", "ext4", 4 * TIB, 2200L * (1L << 30), true));
+        List<DiskInfo> disks = Arrays.asList(
+                new DiskInfo("硬盘 1", "ST8000VN004", "正常", 36, true),
+                new DiskInfo("硬盘 2", "ST8000VN004", "正常", 37, true),
+                new DiskInfo("硬盘 3", "WD40EFZX", "正常", 34, true));
+        return new StorageSummary(volumes, disks);
+    }
+
+    @Override public boolean powerControlAvailable() { return true; }
+
+    @Override public void powerControl(boolean reboot) throws Exception {
+        throw new IOException("连接实际 NAS 后方可执行" + (reboot ? "重启" : "关机") + "操作");
     }
 
     @Override public Page files(String folder, int offset, String sort, boolean descending) throws Exception {
@@ -163,10 +185,32 @@ final class DemoNas implements Nas {
     @Override public boolean dockerProjectsAvailable() { return true; }
     @Override public List<Container> containers() { return new ArrayList<>(services.values()); }
 
+    @Override public ContainerDetail containerDetail(Container container) {
+        if ("jellyfin".equals(container.name)) {
+            return new ContainerDetail(container.name, container.image, container.status, "host", "always",
+                    "12天 4小时", "4.2%", "428 MiB / 4 GiB",
+                    Collections.singletonList("8096 → 8096/tcp"),
+                    Arrays.asList("/docker/jellyfin/config → /config (rw)", "/media → /media (ro)"),
+                    Arrays.asList("TZ=Asia/Shanghai", "PUID=1026", "PGID=100"));
+        }
+        return new ContainerDetail(container.name, container.image, container.status, "bridge", "unless-stopped",
+                container.running ? "6天 11小时" : "已停止", container.running ? "0.6%" : "0%",
+                container.running ? "42 MiB / 1 GiB" : "0 B",
+                "redis".equals(container.name) ? Collections.singletonList("6379 → 6379/tcp")
+                        : Collections.singletonList("9443 → 9443/tcp"),
+                Collections.singletonList("/docker/" + container.name + " → /data (rw)"),
+                Collections.singletonList("TZ=Asia/Shanghai"));
+    }
+
+    @Override public void deleteContainer(Container container) throws Exception {
+        if (container.running) throw new IOException("请先停止容器后再删除");
+        services.remove(container.name);
+    }
+
     @Override public List<String> images() {
         List<String> images = new ArrayList<>();
         for (Container container : services.values()) images.add(container.image);
-        images.addAll(extraImages);
+        for (String extra : extraImages) if (!images.contains(extra)) images.add(extra);
         return images;
     }
 
@@ -176,9 +220,17 @@ final class DemoNas implements Nas {
         if (!images().contains(image)) extraImages.add(image);
     }
 
+    @Override public void deleteImage(String image) throws Exception {
+        for (Container container : services.values()) {
+            if (image.equals(container.image)) throw new IOException("镜像正在被容器 “" + container.name + "” 使用，无法删除");
+        }
+        if (!extraImages.remove(image)) throw new IOException("未找到该本地镜像");
+    }
+
     @Override public List<Project> projects() {
-        return java.util.Collections.singletonList(new Project("media-stack", "media-stack",
-                projectRunning ? "运行中" : "已停止", projectRunning, true));
+        return Collections.singletonList(new Project("media-stack", "media-stack",
+                projectRunning ? "运行中" : "已停止", projectRunning, true,
+                "/docker/compose.yaml", Arrays.asList("jellyfin", "redis")));
     }
 
     @Override public void controlProject(Project project, boolean start) {
@@ -192,9 +244,14 @@ final class DemoNas implements Nas {
                 start ? "运行中" : "已停止", start, true));
     }
 
-    @Override public String logs(Container container) {
-        return "08:30:10  " + container.name + " 载入配置\n08:30:11  服务初始化完成\n"
-                + (container.running ? "08:30:12  服务已就绪\n" : "09:19:45  服务已停止\n");
+    @Override public String logs(Container container, int limit) {
+        String base = "08:30:10  " + container.name + " 载入配置文件\n"
+                + "08:30:10  监听网络端口并初始化存储路径\n"
+                + "08:30:11  服务初始化完成\n"
+                + (container.running
+                ? "08:30:12  健康检查通过 · 服务已就绪\n08:35:00  GET /health 200 OK (2ms)\n"
+                : "09:19:45  收到停止信号 (SIGTERM)\n09:19:46  服务已停止\n");
+        return limit > 160 ? "08:29:59  启动容器守护进程\n" + base : base;
     }
 
     @Override public void logout() { }

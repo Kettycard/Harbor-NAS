@@ -33,6 +33,7 @@ final class ApiIntegrationTest {
     private static final String AUTH = "SYNO.API.Auth";
     private static final String UTILIZATION = "SYNO.Core.System.Utilization";
     private static final String NETWORK = "SYNO.DSM.Network";
+    private static final String STORAGE = "SYNO.Storage.CGI.Storage";
     private static final String SID = "test-session-1";
     private static final String TOKEN = "test-token";
     private static final String FOLDER = "/资料";
@@ -149,6 +150,9 @@ final class ApiIntegrationTest {
         AtomicBoolean redirect = new AtomicBoolean();
         AtomicBoolean partialUsage = new AtomicBoolean();
         AtomicBoolean networkDenied = new AtomicBoolean();
+        AtomicBoolean rebootCalled = new AtomicBoolean();
+        AtomicBoolean deletedContainer = new AtomicBoolean();
+        AtomicBoolean deletedImage = new AtomicBoolean();
         try (Fixture fixture = new Fixture() {
             @Override void handler(HttpExchange exchange) throws Exception {
                 Map<String, String> args = request(exchange);
@@ -193,7 +197,12 @@ final class ApiIntegrationTest {
                         send(exchange, ok(json("model", "DS923+", "version_string", "DSM 7.2")));
                         return;
                     case "SYNO.Core.System":
-                        send(exchange, ok(json("hostname", "Lab-NAS")));
+                        if ("reboot".equals(method)) {
+                            rebootCalled.set(true);
+                            send(exchange, ok(new JSONObject()));
+                            return;
+                        }
+                        send(exchange, ok(json("hostname", "Lab-NAS", "up_time", "3661", "sys_temp", 39, "ram_size", 8192)));
                         return;
                     case UTILIZATION:
                         expect("get", method);
@@ -205,6 +214,8 @@ final class ApiIntegrationTest {
                             return;
                         }
                         send(exchange, ok(json("cpu", json("user_load", 12, "system_load", 8, "other_load", 3),
+                                "memory", json("real_usage", 48, "total_real", 8388608L, "avail_real", 4194304L,
+                                        "cached", 1048576L, "buffer", 262144L),
                                 "network", new JSONArray().put(json("device", "eth0", "rx", 55, "tx", 25))
                                         .put(json("device", "total", "rx", 12345678901L, "tx", 675)))));
                         return;
@@ -212,12 +223,22 @@ final class ApiIntegrationTest {
                         expect("list", method);
                         expect("2", args.get("version"));
                         if (networkDenied.get()) { send(exchange, error(105)); return; }
-                        JSONObject mainLink = json("id", "ovs_eth0",
-                                "ip", new JSONArray().put(json("address", "192.0.2.15")),
+                        JSONObject mainLink = json("id", "ovs_eth0", "status", "connected", "speed", 2500,
+                                "ip", new JSONArray().put(json("address", "192.0.2.15", "mask", "255.255.255.0", "gateway", "192.0.2.1")),
                                 "ipv6", new JSONArray().put(json("address", "2001:db8::15")));
                         JSONObject inactiveLink = json("id", "eth1",
                                 "ip", new JSONArray().put(json("address", "0.0.0.0")));
                         send(exchange, ok(json("interfaces", new JSONArray().put(mainLink).put(inactiveLink))));
+                        return;
+                    case STORAGE:
+                        expect("load_info", method);
+                        expect("1", args.get("version"));
+                        send(exchange, ok(json("volumes", new JSONArray()
+                                        .put(json("display_name", "存储卷 1", "status", "normal", "fs_type", "btrfs",
+                                                "size", json("total", "4000000000000", "used", "1500000000000")))
+                                        .put(json("id", "volume_2", "status", "degraded", "fs_type", "ext4",
+                                                "size", json("total", 2000000000000L, "used", 500000000000L))),
+                                "disks", new JSONArray().put(json("name", "硬盘 1", "model", "WD40EFZX", "status", "normal", "temp", 35)))));
                         return;
                     case FILE + "List":
                         if (redirect.get()) {
@@ -313,6 +334,18 @@ final class ApiIntegrationTest {
                                     .put(json("Name", "/paused", "Config", json("Image", "nginx:1"), "State",
                                             json("Status", "paused", "Running", true)))
                                     .put(json("name", "db", "status", "stopped")))));
+                        } else if ("get".equals(method)) {
+                            expect(JSONObject.quote("redis"), args.get("name"));
+                            send(exchange, ok(json("details", json("image", "redis:7", "network_mode", "bridge",
+                                    "restart_policy", "always", "up_time", "2天", "cpu_usage", 1.5,
+                                    "memory_usage", 67108864L, "memory_limit", 1073741824L,
+                                    "port_bindings", new JSONArray().put(json("host_port", "6379", "container_port", "6379", "type", "tcp")),
+                                    "volume_bindings", new JSONArray().put(json("host_volume_file", "/docker/redis", "mount_point", "/data", "type", "rw")),
+                                    "env_variables", new JSONArray().put(json("key", "TZ", "value", "Asia/Shanghai"))))));
+                        } else if ("delete".equals(method)) {
+                            expect(JSONObject.quote("db"), args.get("name"));
+                            deletedContainer.set(true);
+                            send(exchange, ok(new JSONObject()));
                         } else {
                             expect("1", args.get("version"));
                             expect("restart", method);
@@ -325,6 +358,11 @@ final class ApiIntegrationTest {
                             expect(JSONObject.quote("library/nginx"), args.get("repository"));
                             expect(JSONObject.quote("stable"), args.get("tag"));
                             send(exchange, ok(new JSONObject()));
+                        } else if ("delete".equals(method)) {
+                            expect(JSONObject.quote("nginx"), args.get("repository"));
+                            expect(JSONObject.quote("stable"), args.get("tag"));
+                            deletedImage.set(true);
+                            send(exchange, ok(new JSONObject()));
                         } else {
                             send(exchange, ok(json("images", new JSONArray().put(json("repository", "nginx",
                                     "tags", new JSONArray().put("stable").put("latest"))))));
@@ -332,7 +370,8 @@ final class ApiIntegrationTest {
                         return;
                     case "SYNO.Docker.Project":
                         if (method.equals("list")) {
-                            send(exchange, ok(json("uuid-1", json("id", "uuid-1", "name", "Stack", "status", "RUNNING"))));
+                            send(exchange, ok(json("uuid-1", json("id", "uuid-1", "name", "Stack", "status", "RUNNING",
+                                    "path", "/docker/stack", "services", new JSONArray().put("web").put("db")))));
                         } else {
                             expect("stop", method);
                             expect(JSONObject.quote("uuid-1"), args.get("id"));
@@ -342,6 +381,7 @@ final class ApiIntegrationTest {
                     case "SYNO.Docker.Container.Log":
                         expect("get", method);
                         expect(JSONObject.quote("redis"), args.get("name"));
+                        expect("500", args.get("limit"));
                         send(exchange, ok(json("logs", new JSONArray().put(json("created", "date", "text", "ready")))));
                         return;
                     default: throw new AssertionError(api);
@@ -354,19 +394,38 @@ final class ApiIntegrationTest {
             DsmNas.DsmError otp = fails(DsmNas.DsmError.class, () -> fixture.login(""));
             expect(403, otp.code);
             DsmNas nas = fixture.login("123456");
-            expect("Lab-NAS", nas.device().name);
-            expect("DS923+", nas.device().model);
+            Nas.Device device = nas.device();
+            expect("Lab-NAS", device.name);
+            expect("DS923+", device.model);
+            expect("1小时 1分", device.uptime);
+            expect(39, device.temperatureC);
+            expect(8192L * 1024 * 1024, device.memoryTotalBytes);
             Nas.Usage usage = nas.usage();
             expect(23, usage.cpuPercent);
+            expect(48, usage.memoryPercent);
             expect(12345678901L, usage.receiveBytesPerSecond);
             expect(675L, usage.sendBytesPerSecond);
             List<Nas.NetworkInterface> links = nas.networkInterfaces();
             expect(1, links.size());
             expect("ovs_eth0", links.get(0).name);
             expect(List.of("192.0.2.15", "2001:db8::15"), links.get(0).addresses);
+            expect("已连接 · 2500 Mbps · 子网 255.255.255.0 · 网关 192.0.2.1", links.get(0).details);
+            Nas.StorageSummary storage = nas.storage();
+            expect(2, storage.volumes.size());
+            expect("存储卷 1", storage.volumes.get(0).name);
+            expect(true, storage.volumes.get(0).healthy);
+            expect(2500000000000L, storage.volumes.get(0).freeBytes);
+            expect(false, storage.volumes.get(1).healthy);
+            expect("降级", storage.volumes.get(1).status);
+            expect(1, storage.disks.size());
+            expect(35, storage.disks.get(0).temperatureC);
+            expect(true, nas.powerControlAvailable());
+            nas.powerControl(true);
+            expect(true, rebootCalled.get());
             partialUsage.set(true);
             Nas.Usage partial = nas.usage();
             expect(-1, partial.cpuPercent);
+            expect(-1, partial.memoryPercent);
             expect(0L, partial.receiveBytesPerSecond);
             expect(-1L, partial.sendBytesPerSecond);
             networkDenied.set(true);
@@ -394,13 +453,26 @@ final class ApiIntegrationTest {
             expect(true, nas.dockerAvailable());
             expect(List.of("nginx:latest", "nginx:stable"), nas.images());
             nas.pullImage("library/nginx", "stable");
+            nas.deleteImage("nginx:stable");
+            expect(true, deletedImage.get());
             List<Nas.Container> containers = nas.containers();
             expect(false, containers.get(1).controllable);
             expect(true, containers.get(2).running);
-            expect("date  ready\n", nas.logs(containers.get(2)));
+            Nas.ContainerDetail detail = nas.containerDetail(containers.get(2));
+            expect("bridge", detail.networkMode);
+            expect("1.5%", detail.cpuUsage);
+            expect(List.of("6379 → 6379/tcp"), detail.ports);
+            expect(List.of("/docker/redis → /data (rw)"), detail.mounts);
+            expect(List.of("TZ=Asia/Shanghai"), detail.env);
+            expect("date  ready\n", nas.logs(containers.get(2), 500));
             nas.control(containers.get(2), "restart");
+            nas.deleteContainer(containers.get(0));
+            expect(true, deletedContainer.get());
+            fails(IOException.class, () -> nas.deleteContainer(containers.get(2)));
             Nas.Project project = nas.projects().get(0);
             expect(true, project.running);
+            expect("/docker/stack", project.path);
+            expect(List.of("web", "db"), project.services);
             nas.controlProject(project, false);
             redirect.set(true);
             fails(IOException.class, () -> nas.files("", 0, "name", false));
@@ -432,6 +504,14 @@ final class ApiIntegrationTest {
         expect(false, demo.projects().get(0).running);
         demo.pullImage("nginx", "stable");
         expect(true, demo.images().contains("nginx:stable"));
+        demo.deleteImage("nginx:stable");
+        expect(false, demo.images().contains("nginx:stable"));
+        expect(2, demo.storage().volumes.size());
+        expect(3, demo.storage().disks.size());
+        expect(46, demo.usage().memoryPercent);
+        expect("host", demo.containerDetail(demo.containers().get(0)).networkMode);
+        demo.deleteContainer(demo.containers().get(2));
+        expect(2, demo.containers().size());
     }
 
     private static Map<String, String> request(HttpExchange exchange) throws Exception {
@@ -477,7 +557,11 @@ final class ApiIntegrationTest {
 
     private static JSONObject json(Object... fields) {
         JSONObject result = new JSONObject();
-        for (int index = 0; index < fields.length; index += 2) result.put((String) fields[index], fields[index + 1]);
+        try {
+            for (int index = 0; index < fields.length; index += 2) result.put((String) fields[index], fields[index + 1]);
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
         return result;
     }
 

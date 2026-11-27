@@ -41,10 +41,11 @@ final class DsmNas implements Nas {
     private static final String SYSTEM = "SYNO.Core.System";
     private static final String UTILIZATION = "SYNO.Core.System.Utilization";
     private static final String NETWORK = "SYNO.DSM.Network";
+    private static final String STORAGE = "SYNO.Storage.CGI.Storage";
     private static final int PAGE = 100;
     private static final long MAX_JSON = 16L * 1024 * 1024;
     private static final String DETAILS = "[\"size\",\"time\"]";
-    private static final String QUERY = String.join(",", AUTH, DEVICE, SYSTEM, UTILIZATION, NETWORK, FILE + "List",
+    private static final String QUERY = String.join(",", AUTH, DEVICE, SYSTEM, UTILIZATION, NETWORK, STORAGE, FILE + "List",
             FILE + "Search", FILE + "CreateFolder", FILE + "Rename", FILE + "Delete",
             FILE + "CopyMove", FILE + "Sharing", FILE + "Upload", FILE + "Download", CONTAINER, LOG, IMAGE, PROJECT);
 
@@ -336,7 +337,12 @@ final class DsmNas implements Nas {
         String model = first(system.optString("model"), info.optString("model"), info.optString("modelname"));
         String version = first(info.optString("version_string"), info.optString("version"),
                 system.optString("firmware_ver"));
-        return new Device(name, model, version);
+        String uptime = formatUptime(first(system.optString("up_time"), info.optString("up_time"), info.optString("uptime")));
+        int temperature = system.optInt("sys_temp", -1);
+        if (temperature < 0) temperature = info.optInt("temperature", -1);
+        long ramMb = system.optLong("ram_size", -1);
+        long memoryTotalBytes = ramMb > 0 ? ramMb * 1024L * 1024L : -1;
+        return new Device(name, model, version, uptime, temperature, memoryTotalBytes);
     }
 
     @Override public Usage usage() throws Exception {
@@ -363,7 +369,31 @@ final class DsmNas implements Nas {
                 break;
             }
         }
-        return new Usage(percent, receive, send);
+        int memPercent = -1;
+        long memUsedBytes = -1;
+        long memTotalBytes = -1;
+        JSONObject memory = result.optJSONObject("memory");
+        if (memory != null) {
+            int realUsage = memory.optInt("real_usage", -1);
+            long totalReal = memory.optLong("total_real", -1);
+            long availReal = memory.optLong("avail_real", -1);
+            long memorySize = memory.optLong("memory_size", -1);
+            if (totalReal > 0) memTotalBytes = totalReal * 1024L;
+            else if (memorySize > 0) memTotalBytes = memorySize * 1024L;
+            if (realUsage >= 0 && realUsage <= 100) memPercent = realUsage;
+            else if (totalReal > 0 && availReal >= 0 && availReal <= totalReal) {
+                memPercent = (int) Math.min(100, Math.round(100.0 * (totalReal - availReal) / totalReal));
+            }
+            if (totalReal > 0 && availReal >= 0 && availReal <= totalReal) {
+                long cached = Math.max(0, memory.optLong("cached", 0));
+                long buffer = Math.max(0, memory.optLong("buffer", 0));
+                long active = totalReal - availReal - cached - buffer;
+                memUsedBytes = (active >= 0 ? active : totalReal - availReal) * 1024L;
+            } else if (memTotalBytes > 0 && memPercent >= 0) {
+                memUsedBytes = Math.round(memTotalBytes * (memPercent / 100.0));
+            }
+        }
+        return new Usage(percent, receive, send, memPercent, memUsedBytes, memTotalBytes);
     }
 
     @Override public List<NetworkInterface> networkInterfaces() throws Exception {
@@ -375,11 +405,128 @@ final class DsmNas implements Nas {
             JSONObject link = links.optJSONObject(index);
             if (link == null) continue;
             List<String> addresses = new ArrayList<>();
-            addAddresses(addresses, link.optJSONArray("ip"));
+            JSONArray ipv4 = link.optJSONArray("ip");
+            addAddresses(addresses, ipv4);
             addAddresses(addresses, link.optJSONArray("ipv6"));
-            if (!addresses.isEmpty()) interfaces.add(new NetworkInterface(link.optString("id", ""), addresses));
+            if (!addresses.isEmpty()) {
+                interfaces.add(new NetworkInterface(link.optString("id", ""), addresses, networkDetails(link, ipv4)));
+            }
         }
         return interfaces;
+    }
+
+    @Override public StorageSummary storage() throws Exception {
+        if (!has(STORAGE)) return null;
+        JSONObject result = data(call(STORAGE, 1, "load_info"));
+        List<StorageVolume> volumes = new ArrayList<>();
+        JSONArray volumeItems = firstArray(result, "volumes", "vol_info");
+        if (volumeItems != null) {
+            for (int index = 0; index < volumeItems.length(); index++) {
+                JSONObject item = volumeItems.optJSONObject(index);
+                if (item == null) continue;
+                String name = first(item.optString("display_name"), item.optString("id"), item.optString("vol_path"), "存储卷");
+                String rawStatus = first(item.optString("status"), "normal");
+                String fs = first(item.optString("fs_type"), item.optString("fs"));
+                JSONObject size = item.optJSONObject("size");
+                long total = parseLong(size == null ? item.opt("total_size") : size.opt("total"), -1);
+                long used = parseLong(size == null ? item.opt("used_size") : size.opt("used"), -1);
+                long free = total > 0 && used >= 0 && used <= total ? total - used : -1;
+                boolean healthy = "normal".equalsIgnoreCase(rawStatus) || "healthy".equalsIgnoreCase(rawStatus);
+                volumes.add(new StorageVolume(name, storageStatus(rawStatus), fs, total, free, healthy));
+            }
+        }
+        List<DiskInfo> disks = new ArrayList<>();
+        JSONArray diskItems = firstArray(result, "disks", "disk_info");
+        if (diskItems != null) {
+            for (int index = 0; index < diskItems.length(); index++) {
+                JSONObject item = diskItems.optJSONObject(index);
+                if (item == null) continue;
+                String name = first(item.optString("name"), item.optString("longName"), item.optString("id"), "硬盘");
+                String model = first(item.optString("model"), item.optString("vendor")).trim();
+                String rawStatus = first(item.optString("status"), item.optString("smart_status"));
+                int temp = item.optInt("temp", -1);
+                boolean healthy = rawStatus.isEmpty() || "normal".equalsIgnoreCase(rawStatus)
+                        || "healthy".equalsIgnoreCase(rawStatus);
+                disks.add(new DiskInfo(name, model, storageStatus(rawStatus), temp, healthy));
+            }
+        }
+        return new StorageSummary(volumes, disks);
+    }
+
+    @Override public boolean powerControlAvailable() { return has(SYSTEM); }
+
+    @Override public void powerControl(boolean reboot) throws Exception {
+        if (!has(SYSTEM)) throw new IOException("此 DSM 未提供电源控制接口");
+        call(SYSTEM, 1, 1, reboot ? "reboot" : "shutdown", params());
+    }
+
+    private static String networkDetails(JSONObject link, JSONArray ipv4) {
+        List<String> parts = new ArrayList<>();
+        String status = first(link.optString("status"), link.optBoolean("up", false) ? "connected" : "");
+        if ("connected".equalsIgnoreCase(status) || "up".equalsIgnoreCase(status)) parts.add("已连接");
+        else if ("disconnected".equalsIgnoreCase(status) || "down".equalsIgnoreCase(status)) parts.add("未连接");
+        else if (!status.isEmpty()) parts.add(status);
+        int speed = link.optInt("speed", -1);
+        if (speed > 0) parts.add(speed >= 1000 && speed % 1000 == 0 ? (speed / 1000) + " Gbps" : speed + " Mbps");
+        String mask = firstField(ipv4, "mask");
+        if (!mask.isEmpty()) parts.add("子网 " + mask);
+        String gateway = first(link.optString("gateway"), firstField(ipv4, "gateway"));
+        if (!gateway.isEmpty()) parts.add("网关 " + gateway);
+        return String.join(" · ", parts);
+    }
+
+    private static String firstField(JSONArray records, String key) {
+        for (int index = 0; records != null && index < records.length(); index++) {
+            JSONObject record = records.optJSONObject(index);
+            String value = record == null ? "" : record.optString(key).trim();
+            if (!value.isEmpty() && !value.equals("0.0.0.0")) return value;
+        }
+        return "";
+    }
+
+    private static String storageStatus(String raw) {
+        if (raw == null || raw.isEmpty()) return "状态未知";
+        switch (raw.toLowerCase(Locale.ROOT)) {
+            case "normal":
+            case "healthy":
+                return "正常";
+            case "background":
+            case "checking":
+                return "检查中";
+            case "degraded":
+                return "降级";
+            case "crashed":
+                return "已损毁";
+            case "attention":
+            case "warning":
+                return "需要注意";
+            default:
+                return raw;
+        }
+    }
+
+    private static String formatUptime(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String value = raw.trim();
+        if (value.matches("[0-9]+")) {
+            long seconds = Long.parseLong(value);
+            long days = seconds / 86400;
+            long hours = (seconds % 86400) / 3600;
+            long minutes = (seconds % 3600) / 60;
+            if (days > 0) return days + "天 " + hours + "小时";
+            if (hours > 0) return hours + "小时 " + minutes + "分";
+            return Math.max(1, minutes) + "分钟";
+        }
+        return value.replace("days", "天").replace("day", "天");
+    }
+
+    private static long parseLong(Object value, long fallback) {
+        if (value instanceof Number) return ((Number) value).longValue();
+        if (value instanceof String) {
+            try { return Long.parseLong(((String) value).trim()); }
+            catch (NumberFormatException ignored) { }
+        }
+        return fallback;
     }
 
     private static void addAddresses(List<String> addresses, JSONArray records) {
@@ -678,9 +825,56 @@ final class DsmNas implements Nas {
         call(CONTAINER, 1, 1, action, params("name", quote(container.name)));
     }
 
+    @Override public ContainerDetail containerDetail(Container container) throws Exception {
+        JSONObject root = data(call(CONTAINER, 1, Integer.MAX_VALUE, "get", params("name", quote(container.name))));
+        JSONObject details = root.optJSONObject("details");
+        if (details == null) details = root;
+        JSONObject config = details.optJSONObject("Config");
+        JSONObject hostConfig = details.optJSONObject("HostConfig");
+        JSONObject state = details.optJSONObject("State");
+        if (state == null) state = details.optJSONObject("state");
+        String image = first(details.optString("image"), config == null ? "" : config.optString("Image"), container.image);
+        String networkMode = first(details.optString("network_mode"),
+                hostConfig == null ? "" : hostConfig.optString("NetworkMode"),
+                joinNames(details.optJSONArray("network")));
+        JSONObject restart = hostConfig == null ? null : hostConfig.optJSONObject("RestartPolicy");
+        String restartPolicy = first(details.optString("restart_policy"),
+                restart == null ? "" : restart.optString("Name"));
+        String uptime = first(details.optString("up_time"),
+                state == null ? "" : state.optString("StartedAt"));
+        String cpuUsage = formatCpuPercent(details.opt("cpu_usage"), details.opt("cpu"));
+        String memoryUsage = formatMemoryUsage(details.opt("memory_usage"), details.opt("memory"),
+                details.opt("memory_limit"), details.opt("mem_limit"));
+        List<String> ports = parsePorts(details);
+        List<String> mounts = parseMounts(details);
+        List<String> env = parseEnv(details, config);
+        return new ContainerDetail(container.name, image, container.status, networkMode, restartPolicy,
+                uptime, cpuUsage, memoryUsage, ports, mounts, env);
+    }
+
+    @Override public void deleteContainer(Container container) throws Exception {
+        if (!container.controllable) throw new IOException("此容器暂不可删除");
+        if (container.running) throw new IOException("请先停止容器后再删除");
+        call(CONTAINER, 1, 1, "delete", params("name", quote(container.name), "force", "false"));
+    }
+
     @Override public void pullImage(String repository, String tag) throws Exception {
         validImage(repository, tag);
         call(IMAGE, 1, Integer.MAX_VALUE, "pull", params("repository", quote(repository), "tag", quote(tag)));
+    }
+
+    @Override public void deleteImage(String image) throws Exception {
+        String[] parsed = splitImage(image);
+        validImage(parsed[0], parsed[1]);
+        call(IMAGE, 1, Integer.MAX_VALUE, "delete", params("repository", quote(parsed[0]), "tag", quote(parsed[1])));
+    }
+
+    static String[] splitImage(String image) throws IOException {
+        String value = image == null ? "" : image.trim();
+        int slash = value.lastIndexOf('/');
+        int colon = value.lastIndexOf(':');
+        if (colon > slash) return new String[]{value.substring(0, colon), value.substring(colon + 1)};
+        return new String[]{value, "latest"};
     }
 
     static void validImage(String repository, String tag) throws IOException {
@@ -721,8 +915,22 @@ final class DsmNas implements Nas {
         String status = first(item.optString("status"), item.optString("state"), "状态未知");
         boolean running = status.equalsIgnoreCase("running");
         boolean stopped = status.equalsIgnoreCase("stopped");
+        String path = first(item.optString("path"), item.optString("share_path"));
+        List<String> services = new ArrayList<>();
+        JSONArray serviceItems = firstArray(item, "services", "containers");
+        if (serviceItems != null) {
+            for (int index = 0; index < serviceItems.length(); index++) {
+                Object entry = serviceItems.opt(index);
+                if (entry instanceof String && !((String) entry).isEmpty()) services.add((String) entry);
+                else if (entry instanceof JSONObject) {
+                    String serviceName = first(((JSONObject) entry).optString("name"),
+                            ((JSONObject) entry).optString("service"));
+                    if (!serviceName.isEmpty()) services.add(serviceName);
+                }
+            }
+        }
         result.add(new Project(id, name, running ? "运行中" : stopped ? "已停止" : status,
-                running, (running || stopped) && !item.optBoolean("is_package")));
+                running, (running || stopped) && !item.optBoolean("is_package"), path, services));
     }
 
     @Override public void controlProject(Project project, boolean start) throws Exception {
@@ -730,13 +938,15 @@ final class DsmNas implements Nas {
         call(PROJECT, 1, Integer.MAX_VALUE, start ? "start" : "stop", params("id", quote(project.id)));
     }
 
-    @Override public String logs(Container container) throws Exception {
+    @Override public String logs(Container container, int limit) throws Exception {
+        int bounded = Math.max(1, Math.min(limit, 500));
         JSONObject result = data(call(LOG, 1, Integer.MAX_VALUE, "get",
-                params("name", quote(container.name), "sort_dir", quote("DESC"), "offset", "0", "limit", "160")));
+                params("name", quote(container.name), "sort_dir", quote("DESC"),
+                        "offset", "0", "limit", String.valueOf(bounded))));
         JSONArray values = firstArray(result, "logs", "list");
         if (values == null) throw new IOException("DSM 返回的日志格式无法识别");
         StringBuilder logs = new StringBuilder();
-        for (int index = values.length() - 1; index >= 0 && logs.length() < 110000; index--) {
+        for (int index = values.length() - 1; index >= 0 && logs.length() < 240000; index--) {
             JSONObject item = values.optJSONObject(index);
             if (item == null) logs.append(values.optString(index));
             else {
@@ -746,7 +956,103 @@ final class DsmNas implements Nas {
             }
             logs.append('\n');
         }
-        return logs.length() > 110000 ? logs.substring(0, 110000) : logs.toString();
+        return logs.length() > 240000 ? logs.substring(0, 240000) : logs.toString();
+    }
+
+    private static String joinNames(JSONArray items) {
+        if (items == null) return "";
+        List<String> names = new ArrayList<>();
+        for (int index = 0; index < items.length(); index++) {
+            Object item = items.opt(index);
+            String name = item instanceof String ? (String) item
+                    : item instanceof JSONObject ? first(((JSONObject) item).optString("name"), ((JSONObject) item).optString("Name")) : "";
+            if (!name.isEmpty()) names.add(name);
+        }
+        return String.join(", ", names);
+    }
+
+    private static String formatCpuPercent(Object primary, Object fallback) {
+        double value = parseDouble(primary, parseDouble(fallback, -1));
+        if (value < 0) return "";
+        return String.format(Locale.ROOT, value >= 10 || value == Math.floor(value) ? "%.0f%%" : "%.1f%%", value);
+    }
+
+    private static String formatMemoryUsage(Object usedObj, Object fallbackUsed, Object limitObj, Object fallbackLimit) {
+        long used = parseLong(usedObj, parseLong(fallbackUsed, -1));
+        long limit = parseLong(limitObj, parseLong(fallbackLimit, -1));
+        if (used < 0) return "";
+        String usedText = formatBytes(used);
+        return limit > 0 ? usedText + " / " + formatBytes(limit) : usedText;
+    }
+
+    private static double parseDouble(Object value, double fallback) {
+        if (value instanceof Number) return ((Number) value).doubleValue();
+        if (value instanceof String) {
+            try { return Double.parseDouble(((String) value).trim()); }
+            catch (NumberFormatException ignored) { }
+        }
+        return fallback;
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        String[] units = {"KiB", "MiB", "GiB", "TiB"};
+        double amount = bytes / 1024.0;
+        int index = 0;
+        while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++; }
+        return String.format(Locale.ROOT, amount >= 100 || amount == Math.floor(amount) ? "%.0f %s" : "%.1f %s",
+                amount, units[index]);
+    }
+
+    private static List<String> parsePorts(JSONObject details) {
+        List<String> ports = new ArrayList<>();
+        JSONArray bindings = firstArray(details, "port_bindings", "Ports");
+        if (bindings == null) return ports;
+        for (int index = 0; index < bindings.length(); index++) {
+            JSONObject item = bindings.optJSONObject(index);
+            if (item == null) continue;
+            String host = first(item.optString("host_port"), item.optString("PublicPort"));
+            String container = first(item.optString("container_port"), item.optString("PrivatePort"));
+            String proto = first(item.optString("type"), item.optString("Type"), "tcp");
+            if (!container.isEmpty()) {
+                ports.add((host.isEmpty() ? "—" : host) + " → " + container + "/" + proto);
+            }
+        }
+        return ports;
+    }
+
+    private static List<String> parseMounts(JSONObject details) {
+        List<String> mounts = new ArrayList<>();
+        JSONArray bindings = firstArray(details, "volume_bindings", "Mounts");
+        if (bindings == null) return mounts;
+        for (int index = 0; index < bindings.length(); index++) {
+            JSONObject item = bindings.optJSONObject(index);
+            if (item == null) continue;
+            String host = first(item.optString("host_volume_file"), item.optString("Source"));
+            String target = first(item.optString("mount_point"), item.optString("Destination"));
+            String type = first(item.optString("type"), item.optBoolean("RW", true) ? "rw" : "ro");
+            if (!target.isEmpty()) {
+                mounts.add((host.isEmpty() ? target : host + " → " + target) + (type.isEmpty() ? "" : " (" + type + ")"));
+            }
+        }
+        return mounts;
+    }
+
+    private static List<String> parseEnv(JSONObject details, JSONObject config) {
+        List<String> env = new ArrayList<>();
+        JSONArray items = firstArray(details, "env_variables");
+        if (items == null && config != null) items = config.optJSONArray("Env");
+        if (items == null) return env;
+        for (int index = 0; index < items.length(); index++) {
+            Object raw = items.opt(index);
+            if (raw instanceof String && !((String) raw).isEmpty()) env.add((String) raw);
+            else if (raw instanceof JSONObject) {
+                JSONObject item = (JSONObject) raw;
+                String key = item.optString("key");
+                if (!key.isEmpty()) env.add(key + "=" + item.optString("value"));
+            }
+        }
+        return env;
     }
 
     @Override public void logout() {
