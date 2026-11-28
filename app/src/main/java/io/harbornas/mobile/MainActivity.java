@@ -115,7 +115,8 @@ public final class MainActivity extends Activity {
     private Dialog progressDialog;
     private TextView progressText;
     private EditText loginAddress, loginAccount, loginPassword, loginOtp;
-    private Switch loginCompatibility;
+    private Switch loginCompatibility, loginRemember;
+    private TextView loginPrivacyNote;
     private LinearLayout loginNotice;
     private View loginButton, demoButton, otpLink;
 
@@ -409,6 +410,8 @@ public final class MainActivity extends Activity {
         LinearLayout passwordRow = ui.row();
         loginPassword = ui.field("DSM 密码", SECRET);
         loginPassword.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        boolean remember = CredentialStore.isRememberEnabled(prefs);
+        if (remember) loginPassword.setText(CredentialStore.load(prefs));
         ui.weighted(passwordRow, loginPassword);
         ui.space(passwordRow, 8);
         FrameLayout reveal = new FrameLayout(this);
@@ -432,6 +435,13 @@ public final class MainActivity extends Activity {
             ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(loginOtp, InputMethodManager.SHOW_IMPLICIT);
         });
         ui.add(form, showOtp);
+        loginRemember = new Switch(this);
+        loginRemember.setText("记住密码");
+        loginRemember.setTextColor(ui.ink);
+        loginRemember.setTextSize(14);
+        loginRemember.setMinHeight(ui.dp(44));
+        loginRemember.setChecked(remember);
+        ui.add(form, loginRemember);
         loginCompatibility = new Switch(this);
         loginCompatibility.setText("兼容连接");
         loginCompatibility.setTextColor(ui.ink);
@@ -452,9 +462,16 @@ public final class MainActivity extends Activity {
         ui.add(form, demoButton);
         ui.add(body, form);
         ui.gap(body, 14);
-        TextView note = ui.text("密码只用于本次登录", 12, ui.faint, false);
-        note.setGravity(Gravity.CENTER);
-        ui.add(body, note);
+        loginPrivacyNote = ui.text(remember ? "密码将使用设备密钥库加密保存在本机" : "密码只用于本次登录",
+                12, ui.faint, false);
+        loginPrivacyNote.setGravity(Gravity.CENTER);
+        ui.add(body, loginPrivacyNote);
+        loginRemember.setOnCheckedChangeListener((ignored, checked) -> {
+            if (loginPrivacyNote != null) {
+                loginPrivacyNote.setText(checked ? "密码将使用设备密钥库加密保存在本机" : "密码只用于本次登录");
+            }
+            if (!checked) CredentialStore.clear(prefs);
+        });
         loginPassword.setImeOptions(EditorInfo.IME_ACTION_GO);
         loginOtp.setImeOptions(EditorInfo.IME_ACTION_GO);
         loginPassword.setOnEditorActionListener((view, action, event) -> {
@@ -498,6 +515,7 @@ public final class MainActivity extends Activity {
         if (busy || nas != null) return;
         String user = value(loginAccount).trim(), password = value(loginPassword), otp = value(loginOtp).trim();
         boolean compatibility = loginCompatibility.isChecked();
+        boolean remember = loginRemember.isChecked();
         URI address;
         try {
             address = DsmNas.address(value(loginAddress), compatibility);
@@ -507,16 +525,17 @@ public final class MainActivity extends Activity {
             loginError(errorMessage(ex));
             return;
         }
-        connect(address, user, password, otp, compatibility, null);
+        connect(address, user, password, otp, compatibility, remember, null);
     }
 
     private void connect(URI address, String user, String password, String otp, boolean compatibility,
-                         X509Certificate approvedCertificate) {
+                         boolean remember, X509Certificate approvedCertificate) {
         hideKeyboard();
         busy = true;
         loginButton.setEnabled(false);
         demoButton.setEnabled(false);
         loginCompatibility.setEnabled(false);
+        loginRemember.setEnabled(false);
         ((TextView) loginButton).setText("正在连接…");
         loginError("");
         worker.execute(() -> {
@@ -526,8 +545,16 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (destroyed) return;
                     busy = false;
-                    loginPassword.setText("");
                     prefs.edit().putString("address", address.toString()).putString("account", user).apply();
+                    if (remember) {
+                        if (!CredentialStore.save(prefs, password)) {
+                            CredentialStore.clear(prefs);
+                            toast("设备密钥库不可用，未能保存密码");
+                        }
+                    } else {
+                        CredentialStore.clear(prefs);
+                    }
+                    loginPassword.setText("");
                     connected(client, address, user, false);
                 });
             } catch (Exception ex) {
@@ -537,6 +564,7 @@ public final class MainActivity extends Activity {
                     loginButton.setEnabled(true);
                     demoButton.setEnabled(true);
                     loginCompatibility.setEnabled(true);
+                    loginRemember.setEnabled(true);
                     ((TextView) loginButton).setText("连接 NAS");
                     if (ex instanceof DsmNas.CertificateApproval) {
                         DsmNas.CertificateApproval approval = (DsmNas.CertificateApproval) ex;
@@ -544,7 +572,7 @@ public final class MainActivity extends Activity {
                                 address + "\n\nSHA-256 指纹\n" + approval.fingerprint
                                         + "\n\n请与 DSM 中的证书指纹核对。确认后仅在本次连接中信任该证书。",
                                 "信任并连接", false,
-                                () -> connect(address, user, password, otp, compatibility, approval.certificate));
+                                () -> connect(address, user, password, otp, compatibility, remember, approval.certificate));
                         return;
                     }
                     if (ex instanceof DsmNas.DsmError) {
@@ -2256,7 +2284,7 @@ public final class MainActivity extends Activity {
         ui.add(body, logoutCard);
 
         ui.gap(body, 12);
-        TextView version = ui.text("港湾 NAS · 1.0.2-beta.2", 12, ui.faint, false);
+        TextView version = ui.text("港湾 NAS · 1.0.2-beta.3", 12, ui.faint, false);
         version.setGravity(Gravity.CENTER);
         ui.add(body, version);
     }
